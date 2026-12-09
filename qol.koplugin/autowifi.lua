@@ -47,9 +47,15 @@ local function held()
     return AutoWifi.manual or next(AutoWifi.holds) ~= nil
 end
 
+local function changed()
+    if deps.changed then pcall(deps.changed) end
+end
+
 local function cancel()
+    local had = AutoWifi.timer ~= nil
     if AutoWifi.timer then UIManager():unschedule(AutoWifi.timer) end
     AutoWifi.timer, AutoWifi.off_at = nil, nil
+    if had then changed() end
 end
 
 local function turnOff(quiet)
@@ -72,8 +78,10 @@ function AutoWifi.check()
         if AutoWifi.enabled() and not held() and not (deps.asleep and deps.asleep()) then
             turnOff(false)
         end
+        changed()
     end
     UIManager():scheduleIn(AutoWifi.GRACE, AutoWifi.timer)
+    changed()
 end
 
 function AutoWifi.hold(name)

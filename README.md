@@ -44,33 +44,49 @@ library view to them and changes everything else.
 For gestures (Settings → Taps and gestures → Gesture manager), SimpleUI quick
 actions or ZenOS controls:
 
+- QoL: Open QoL menu (the whole QoL tab as a pop-up, from anywhere)
 - QoL: Wi-Fi drop
+- QoL: Screenshots
+- QoL: Automatic Wi-Fi on/off
 - QoL: Lockdown 1 hour
 - QoL: Incognito 2 hours
 - QoL: Speed profile on/off
 
-## Install
+## Using with ZenOS
 
-1. Download this repository and copy the `qol.koplugin` folder into KOReader's
-   `plugins` folder:
-   - Kindle: `koreader/plugins/`
-   - Kobo: `.adds/koreader/plugins/`
-   - Android: `koreader/plugins/` in internal storage
-2. Restart KOReader.
+ZenOS hides KOReader's top menu, so the QoL tab isn't where you'd normally
+look. Put QoL where ZenOS keeps its shortcuts instead:
 
-## Wi-Fi drop security
+**In the Controls panel** (the panel you swipe down for)
 
-- A new random 4-digit PIN every time it starts; 5 wrong PINs lock it for a minute.
-- The QR code carries the PIN after `#`, which browsers never send over the
-  network; the page removes it from the address bar after signing in.
-- Every change needs a custom request header, so other web pages can't drive it.
-- Uploads only accept book file types and can't leave your home folder.
-- Uploads are saved atomically (a book only appears once it has fully
-  arrived, so a dropped connection never leaves a broken file behind).
-- Screenshots can only be read from the screenshot folder (and, on a Kindle,
-  `screenshot_*.png` files in the drive root).
-- Nothing is reachable outside your local network unless you forward the port
-  yourself.
+1. Open **Zen Settings → Interface → Controls** and go to its button list.
+2. Tap **Add → Plugin Menu → QoL by Vai**.
+3. ZenOS picks the heart icon by itself. If it shows a different icon, open
+   the button and choose **qol_by_vai** in the icon picker.
+
+Controls has a limit on visible buttons, so you may need to hide one first.
+For one-tap book transfers, also add **Add → Action → QoL: Wi-Fi drop**. It
+gets its own icon, the heart with Wi-Fi bars (**qol_wifi_drop** in the icon
+picker).
+
+**In the Launcher**
+
+1. Open **Zen Settings → Interface → Launcher**.
+2. Tap **Add → Plugin Menu → QoL by Vai**.
+3. Same as above: the heart should be picked for you, or choose
+   **qol_by_vai** as the icon.
+
+**On the Home page**
+
+Turn on **QoL by Vai** under **Zen Settings → Home → Widgets**. It shows what
+QoL is doing right now (for example "Wi-Fi drop running · Wi-Fi off in 2 min")
+and opens the QoL menu when tapped.
+
+The QoL tab itself is still in KOReader's full menu (switch Zen Mode off to
+see it).
+
+ZenOS has its own lighting schedules. Use either those or QoL's Lighting
+schedule, not both, or they'll keep overriding each other.
 
 ## Compatibility
 

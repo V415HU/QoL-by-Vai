@@ -32,6 +32,7 @@ local T = require("ffi/util").template
 
 local DropServer = require("dropserver")
 local AutoWifi = require("autowifi")
+local Zen = require("zenos")
 
 local QoL = WidgetContainer:extend{
     name = "qol",
@@ -53,6 +54,8 @@ local state = {
     usb_asked = false,   -- already asked for this plug-in
     teaching = false,    -- the USB detection test is running
     asleep = false,      -- between Suspend and Resume
+    instance = nil,      -- the current QoL plugin instance
+    zen_tick = nil,
 }
 
 -- Settings from the plugin's earlier name ("Shelf") are copied over once,
@@ -115,6 +118,8 @@ function QoL:init()
         s.focus.lockdown = nil
         saveSettings(s)
     end
+    state.instance = self
+    pcall(self.installIcon, self)
     self.ui.menu:registerToMainMenu(self)
     local ok, err = pcall(function() require("focus").attach(self.ui, settings, saveSettings) end)
     if not ok then logger.err("QoL: focus not attached:", err) end
@@ -124,7 +129,10 @@ function QoL:init()
         notify = function()
             UIManager:show(InfoMessage:new{ text = _("Wi-Fi off: not used for 3 minutes."), timeout = 3 })
         end,
+        changed = function() QoL.statusChanged() end,
     }
+    -- ZenOS Home widget. ZenOS may load after QoL: onZenOSReady registers again.
+    Zen.register(function() return state.instance end)
     if not AutoWifi.started then
         -- Once per KOReader start, after the network state has settled.
         UIManager:scheduleIn(5, function() AutoWifi.onStartup() end)
@@ -144,22 +152,105 @@ function QoL:onDispatcherRegisterActions()
     Dispatcher:registerAction("qol_speed", {
         category = "none", event = "QoLSpeedProfile", title = _("QoL: Speed profile on/off"), general = true,
     })
+    Dispatcher:registerAction("qol_menu", {
+        category = "none", event = "QoLMenu", title = _("QoL: Open QoL menu"), general = true,
+    })
+    Dispatcher:registerAction("qol_autowifi", {
+        category = "none", event = "QoLAutoWifi", title = _("QoL: Automatic Wi-Fi on/off"), general = true,
+    })
+    Dispatcher:registerAction("qol_screenshots", {
+        category = "none", event = "QoLScreenshots", title = _("QoL: Screenshots"), general = true,
+    })
+end
+
+function QoL:onZenOSReady()
+    Zen.register(function() return state.instance end)
+end
+QoL.onZenUIReady = QoL.onZenOSReady
+
+-- Something shown in the status line changed: redraw the ZenOS widget, and
+-- keep a Wi-Fi countdown in it current once a minute.
+function QoL.statusChanged()
+    if not Zen.available() then return end
+    Zen.refresh()
+    if AutoWifi.off_at and not state.zen_tick then
+        state.zen_tick = function()
+            state.zen_tick = nil
+            QoL.statusChanged()
+        end
+        UIManager:scheduleIn(60, state.zen_tick)
+    end
+end
+
+-- ZenOS's plugin picker (Controls, Launcher) opens plugins through a
+-- method called launch.
+function QoL:launch()
+    self:showQoLMenu()
+end
+
+-- Put the icons where icon pickers (ZenOS's included) look: the user icon
+-- folder. qol_by_vai = the heart, qol_wifi_drop = heart with Wi-Fi bars.
+-- Rewritten only when the plugin's copy changes.
+local ICONS = { ["qol.svg"] = "qol_by_vai.svg", ["qol_wifi.svg"] = "qol_wifi_drop.svg" }
+
+function QoL:installIcon()
+    if not self.path then return end
+    local dir = require("datastorage"):getFullDataDir() .. "/icons"
+    if lfs.attributes(dir, "mode") ~= "directory" and not lfs.mkdir(dir) then return end
+    for from, to in pairs(ICONS) do
+        local f = io.open(self.path .. "/" .. from, "rb")
+        if f then
+            local data = f:read("*a"); f:close()
+            local dest = dir .. "/" .. to
+            local g = io.open(dest, "rb")
+            local old = g and g:read("*a"); if g then g:close() end
+            if old ~= data then
+                local h = io.open(dest, "wb")
+                if h then h:write(data); h:close() end
+            end
+        end
+    end
+end
+
+function QoL:onQoLMenu()
+    self:showQoLMenu()
+    return true
+end
+
+function QoL:onQoLAutoWifi()
+    local s = settings()
+    s.auto_wifi = not s.auto_wifi or nil
+    saveSettings(s)
+    AutoWifi.setEnabled(s.auto_wifi == true)
+    UIManager:show(InfoMessage:new{
+        text = s.auto_wifi and _("Automatic Wi-Fi on.") or _("Automatic Wi-Fi off."),
+        timeout = 2,
+    })
+    return true
+end
+
+function QoL:onQoLScreenshots()
+    self:showScreenshots()
+    return true
 end
 
 function QoL:onQoLLockdown()
     local Focus = require("focus")
     if Focus.lockdownActive() then Focus.confirmEndLockdown() else Focus.startLockdown(60, self) end
+    QoL.statusChanged()
     return true
 end
 
 function QoL:onQoLIncognito()
     local Focus = require("focus")
     if Focus.incognitoActive() then Focus.endIncognito(self.ui) else Focus.startIncognito(120, self.ui) end
+    QoL.statusChanged()
     return true
 end
 
 function QoL:onQoLSpeedProfile()
     self:toggleSpeedProfile()
+    QoL.statusChanged()
     return true
 end
 
@@ -195,7 +286,7 @@ end
 -- The QoL tab in KOReader's top menu bar. Added to both menu layouts (file
 -- browser and reader) once, when this file loads, before any menu is built.
 local TAB_ID = "qol"
-local VERSION = "1.2"
+local VERSION = "1.3"
 local TAB_ORDER = {
     "qol_tab_header",
     "----------------------------",
@@ -443,7 +534,7 @@ end
 function QoL:addToMainMenu(menu_items)
     local defs = self:menuDefinitions()
     -- The QoL tab
-    menu_items[TAB_ID] = { icon = tabIcon(self.path) }
+    menu_items[TAB_ID] = { icon = tabIcon(self.path), text = _("QoL by Vai") }
     for _k, id in ipairs(TAB_ORDER) do
         local key = id:match("^qol_tab_(.+)$")
         if key and defs[key] then menu_items[id] = copyDef(defs[key]) end
@@ -456,6 +547,69 @@ function QoL:addToMainMenu(menu_items)
         menu_items.qol_focus = copyDef(defs.focus, { sorting_hint = "tools" })
         menu_items.qol_declutter = copyDef(defs.declutter, { sorting_hint = "more_tools" })
     end
+end
+
+-- The QoL tab on its own, as a pop-up menu. For the "Open QoL menu" action:
+-- works where KOReader's top menu is hidden or replaced (ZenOS, gestures).
+function QoL:qolMenuItems()
+    local defs = self:menuDefinitions()
+    local items = {}
+    for _k, id in ipairs(TAB_ORDER) do
+        if id:sub(1, 1) == "-" then
+            if #items > 0 then items[#items].separator = true end
+        else
+            local key = id:match("^qol_tab_(.+)$")
+            if key and defs[key] then items[#items + 1] = copyDef(defs[key]) end
+        end
+    end
+    items.icon = tabIcon(self.path)
+    return items
+end
+
+-- Open KOReader's own menu at the QoL tab when it has one: that's the menu
+-- every UI plugin (ZenOS included) knows how to show. Otherwise show the QoL
+-- items as a menu of their own.
+function QoL:showQoLMenu()
+    local ok, err = pcall(function()
+        local menu = self.ui and self.ui.menu
+        if not (menu and menu.onShowMenu) then return error("no main menu") end
+        if menu.tab_item_table == nil and menu.setUpdateItemTable then menu:setUpdateItemTable() end
+        local index
+        for i, tab in ipairs(menu.tab_item_table or {}) do
+            if tab.id == TAB_ID then index = i; break end
+        end
+        if not index then return error("no QoL tab in the main menu") end
+        logger.info("QoL: opening the main menu at the QoL tab", index)
+        menu:onShowMenu(index)
+    end)
+    if ok then return end
+    logger.info("QoL: main menu not usable (" .. tostring(err) .. "), showing QoL's own menu")
+    local ok2, err2 = pcall(self.showOwnQoLMenu, self)
+    if not ok2 then
+        logger.warn("QoL: could not open the QoL menu:", err2)
+        UIManager:show(InfoMessage:new{ text = T(_("Could not open the QoL menu:\n%1"), tostring(err2)) })
+    end
+end
+
+function QoL:showOwnQoLMenu()
+    local CenterContainer = require("ui/widget/container/centercontainer")
+    local TouchMenu = require("ui/widget/touchmenu")
+    local Screen = Device.screen
+    local container = CenterContainer:new{
+        covers_header = true,
+        ignore = "height",
+        dimen = Screen:getSize(),
+    }
+    container[1] = TouchMenu:new{
+        width = Screen:getWidth(),
+        tab_item_table = { self:qolMenuItems() },
+        show_parent = container,
+        close_callback = function()
+            UIManager:close(container)
+            QoL.statusChanged()
+        end,
+    }
+    UIManager:show(container)
 end
 
 -- Full-screen About page with the QoL by Vai logo. Tap to close.
@@ -747,6 +901,7 @@ function QoL:startDrop()
     end
     state.drop = server
     AutoWifi.hold("drop")
+    QoL.statusChanged()
     UIManager:insertZMQ(server)
     state.idle_check = function()
         if not state.drop then return end
@@ -762,6 +917,7 @@ function QoL:startDrop()
 end
 
 function QoL.stopDrop()
+    if state.ip_wait then UIManager:unschedule(state.ip_wait); state.ip_wait = nil end
     if state.idle_check then
         UIManager:unschedule(state.idle_check)
         state.idle_check = nil
@@ -777,14 +933,21 @@ function QoL.stopDrop()
         state.drop = nil
         kindleFirewall("D", port)
         AutoWifi.release("drop")
+        QoL.statusChanged()
     end
 end
 
-function QoL:showDropDialog()
+function QoL:showDropDialog(tries)
     if not state.drop then return end
     local ip = localIp()
+    if state.ip_wait then UIManager:unschedule(state.ip_wait); state.ip_wait = nil end
+    if not ip then
+        -- Wi-Fi has just come on and has no address yet: check again every
+        -- second for up to 20 s, then redraw this window with the QR code.
+        self:waitForIp(tries or 0)
+    end
     local address = ip and string.format("http://%s:%d", ip, state.drop.port)
-        or T(_("this device's IP address, port %1"), state.drop.port)
+        or _("(getting the address, one moment…)")
     if state.drop_dialog then UIManager:close(state.drop_dialog) end
     state.drop_dialog = ConfirmBox:new{
         text = T(_("Wi-Fi drop is on.\n\nOn a computer or phone on the same Wi-Fi, open:\n%1\n\nPIN: %2\n\nBooks go to: %3\nIt stops by itself after 10 minutes without activity.%4"),
@@ -816,6 +979,16 @@ end
 -- The address with the PIN after "#": a phone that scans it signs in by
 -- itself. Browsers never send the part after "#" over the network, and
 -- the page removes it from the address bar after signing in.
+function QoL:waitForIp(tries)
+    if tries >= 20 then return end
+    state.ip_wait = function()
+        state.ip_wait = nil
+        if not (state.drop and state.drop_dialog) then return end
+        if localIp() then self:showDropDialog(tries + 1) else self:waitForIp(tries + 1) end
+    end
+    UIManager:scheduleIn(1, state.ip_wait)
+end
+
 function QoL.dropQRText(ip, port, pin)
     return string.format("http://%s:%d/#pin=%s", ip, port, pin)
 end
@@ -823,6 +996,7 @@ end
 -- A full-screen QR code, drawn at a fixed large size (some KOReader
 -- versions draw their QR pop-up very small). Tap anywhere to close.
 function QoL:showDropQR(ip)
+    logger.info("QoL: showing the Wi-Fi drop QR code, drop running:", state.drop ~= nil, "ip:", ip)
     if not state.drop then return end
     local text = QoL.dropQRText(ip, state.drop.port, state.drop.pin)
     local title = T(_("Scan to open Wi-Fi drop (PIN %1 included)"), state.drop.pin)
