@@ -43,8 +43,6 @@ actions or ZenOS controls:
    - Android: `koreader/plugins/` in internal storage
 2. Restart KOReader.
 
-Coming from **Shelf**? Delete the old `shelf.koplugin` folder. Your settings
-are copied over automatically the first time QoL by Vai starts.
 
 ## Wi-Fi drop security
 
