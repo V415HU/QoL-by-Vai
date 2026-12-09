@@ -128,6 +128,7 @@ fill="currentColor" stroke="none">
       <div class="row">
         <strong class="grow">Screenshots</strong>
         <span class="meta" id="shotCount"></span>
+        <button id="shotRefresh" class="ghost" type="button" style="padding:6px 12px">Refresh</button>
       </div>
       <div class="row" style="margin-top:10px" id="shootRow">
         <button id="shoot" type="button">Take screenshot</button>
@@ -270,6 +271,15 @@ $("shoot").addEventListener("click", async () => {
   } catch (e) { if (e.message !== "signin") shotMsg(e.message, true); }
   $("shoot").disabled = false;
 });
+$("shotRefresh").addEventListener("click", async () => {
+  $("shotRefresh").disabled = true;
+  try { await refreshShots(); shotMsg("Up to date."); } catch (e) { if (e.message !== "signin") shotMsg(e.message, true); }
+  $("shotRefresh").disabled = false;
+});
+// New screenshots taken on the reader show up by themselves while this page
+// is open, and when you come back to it.
+setInterval(() => { if (!document.hidden && !$("app").classList.contains("hidden")) refreshShots().catch(() => {}); }, 15000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden && !$("app").classList.contains("hidden")) refresh(); });
 async function removeShot(s) {
   if (!confirm("Delete this screenshot from the device?\n\n" + s.name)) return;
   try {

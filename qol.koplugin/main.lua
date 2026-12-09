@@ -31,6 +31,7 @@ local _ = require("gettext")
 local T = require("ffi/util").template
 
 local DropServer = require("dropserver")
+local AutoWifi = require("autowifi")
 
 local QoL = WidgetContainer:extend{
     name = "qol",
@@ -117,6 +118,17 @@ function QoL:init()
     self.ui.menu:registerToMainMenu(self)
     local ok, err = pcall(function() require("focus").attach(self.ui, settings, saveSettings) end)
     if not ok then logger.err("QoL: focus not attached:", err) end
+    AutoWifi.setup{
+        settings = settings,
+        asleep = function() return state.asleep or Device.screen_saver_mode end,
+        notify = function()
+            UIManager:show(InfoMessage:new{ text = _("Wi-Fi off: not used for 3 minutes."), timeout = 3 })
+        end,
+    }
+    if not AutoWifi.started then
+        -- Once per KOReader start, after the network state has settled.
+        UIManager:scheduleIn(5, function() AutoWifi.onStartup() end)
+    end
 end
 
 function QoL:onDispatcherRegisterActions()
@@ -154,6 +166,7 @@ end
 function QoL:onSuspend()
     state.asleep = true
     self.stopDrop()
+    pcall(AutoWifi.onSuspend)
     if state.usb_dialog then
         UIManager:close(state.usb_dialog)
         state.usb_dialog = nil
@@ -163,6 +176,11 @@ function QoL:onExit() self.stopDrop() end
 
 function QoL:onNetworkConnected()
     pcall(function() require("focus").onNetworkConnected() end)
+    pcall(AutoWifi.onNetworkConnected)
+end
+
+function QoL:onNetworkDisconnected()
+    pcall(AutoWifi.onNetworkDisconnected)
 end
 
 function QoL:onResume()
@@ -177,12 +195,13 @@ end
 -- The QoL tab in KOReader's top menu bar. Added to both menu layouts (file
 -- browser and reader) once, when this file loads, before any menu is built.
 local TAB_ID = "qol"
-local VERSION = "1.1.1"
+local VERSION = "1.2"
 local TAB_ORDER = {
     "qol_tab_header",
     "----------------------------",
     "qol_tab_drop",
     "qol_tab_shots",
+    "qol_tab_autowifi",
     "----------------------------",
     "qol_tab_lockdown",
     "qol_tab_incognito",
@@ -242,6 +261,8 @@ function QoL:statusSummary()
     if Focus.lockdownActive() then parts[#parts + 1] = Focus.lockdownText() end
     if Focus.incognitoActive() then parts[#parts + 1] = _("Incognito") end
     if self:isSpeedProfileOn() then parts[#parts + 1] = _("Speed profile") end
+    local left = AutoWifi.enabled() and AutoWifi.minutesLeft()
+    if left then parts[#parts + 1] = T(_("Wi-Fi off in %1 min"), left) end
     if #parts == 0 then return _("all quiet") end
     return table.concat(parts, " · ")
 end
@@ -316,6 +337,22 @@ function QoL:menuDefinitions()
         end,
         help_text = _("Screenshots taken with KOReader's screenshot gesture (two-finger diagonal swipe) or from the Wi-Fi drop page. Tap one to view it, hold to delete. They can also be downloaded from the Wi-Fi drop page."),
         callback = function() self:showScreenshots() end,
+    }
+    defs.autowifi = {
+        text_func = function()
+            local left = AutoWifi.enabled() and AutoWifi.minutesLeft()
+            return withStatus(_("Automatic Wi-Fi"), left and T(_("off in %1 min"), left) or nil)
+        end,
+        help_text = _("QoL by Vai: Wi-Fi stays on only while something needs it, like Verso.\n\n- Wi-Fi drop keeps it on while it runs. When drop stops, Wi-Fi goes off 3 minutes later.\n- Wi-Fi you turn on yourself stays on until the reader sleeps.\n- When the reader sleeps, Wi-Fi goes off.\n- Wi-Fi left on when KOReader starts goes off after 3 minutes if nothing uses it."),
+        checked_func = function() return AutoWifi.enabled() end,
+        keep_menu_open = true,
+        callback = function(touchmenu_instance)
+            local s = settings()
+            s.auto_wifi = not s.auto_wifi or nil
+            saveSettings(s)
+            AutoWifi.setEnabled(s.auto_wifi == true)
+            if touchmenu_instance then touchmenu_instance:updateItems() end
+        end,
     }
     defs.usb = {
         text_func = function()
@@ -667,6 +704,7 @@ function QoL:onQoLDrop()
         self:showDropDialog()
         return true
     end
+    AutoWifi.expectConnection()
     NetworkMgr:runWhenOnline(function() self:startDrop() end)
     return true
 end
@@ -701,12 +739,14 @@ function QoL:startDrop()
     local ok, err = server:start()
     if not ok then
         kindleFirewall("D", s.port)
+        AutoWifi.check()
         UIManager:show(InfoMessage:new{
             text = T(_("Could not start Wi-Fi drop on port %1:\n%2\n\nTry another port in Settings → Network → Wi-Fi drop."), s.port, tostring(err)),
         })
         return
     end
     state.drop = server
+    AutoWifi.hold("drop")
     UIManager:insertZMQ(server)
     state.idle_check = function()
         if not state.drop then return end
@@ -736,6 +776,7 @@ function QoL.stopDrop()
         state.drop:stop()
         state.drop = nil
         kindleFirewall("D", port)
+        AutoWifi.release("drop")
     end
 end
 
@@ -746,8 +787,9 @@ function QoL:showDropDialog()
         or T(_("this device's IP address, port %1"), state.drop.port)
     if state.drop_dialog then UIManager:close(state.drop_dialog) end
     state.drop_dialog = ConfirmBox:new{
-        text = T(_("Wi-Fi drop is on.\n\nOn a computer or phone on the same Wi-Fi, open:\n%1\n\nPIN: %2\n\nBooks go to: %3\nIt stops by itself after 10 minutes without activity."),
-            address, state.drop.pin, state.drop.root),
+        text = T(_("Wi-Fi drop is on.\n\nOn a computer or phone on the same Wi-Fi, open:\n%1\n\nPIN: %2\n\nBooks go to: %3\nIt stops by itself after 10 minutes without activity.%4"),
+            address, state.drop.pin, state.drop.root,
+            AutoWifi.enabled() and _("\nWi-Fi goes off 3 minutes after it stops.") or ""),
         ok_text = _("Stop"),
         cancel_text = _("Keep running"),
         ok_callback = function()
@@ -1120,9 +1162,12 @@ local function captureNow()
         name = name:gsub("%.png$", "_" .. tostring(math.random(100, 999)) .. ".png")
         path = QoL.screenshotDir() .. "/" .. name
     end
-    local ok, err = Device.screen:shot(path)
-    if not ok then return nil, err end
-    return name
+    local ok, res, err = pcall(Device.screen.shot, Device.screen, path)
+    -- Some KOReader versions return nothing on success: trust the file.
+    local size = lfs.attributes(path, "size")
+    if size and size > 0 then return name end
+    if not ok then return nil, tostring(res) end
+    return nil, err or (res ~= nil and res ~= true and tostring(res)) or nil
 end
 
 -- Called by the drop page. Draws nothing on the reader, so the capture

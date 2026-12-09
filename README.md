@@ -14,6 +14,7 @@ Everything lives in its own **QoL tab** in KOReader's top menu bar (the heart ic
 | **Speed profile** | Settings | One switch for a snappier e-reader: fewer full refreshes, publisher styles off for new books, rarely used plugins off, fast list view in the file browser*. Turning it off restores your exact previous settings. |
 | **Wi-Fi drop** | Settings → Network | Shows an address, a 4-digit PIN and a QR code. Scan the QR with your phone to sign in instantly, or open the address in any browser on the same Wi-Fi, to upload or delete books. Stops by itself after 10 idle minutes or when the device sleeps. A **transfer log** keeps the last 30 books added or removed (on the device and on the page). |
 | **Screenshots** | | Take a screenshot from the Wi-Fi drop page on your phone (now or after 3–10 seconds) and download it right there. The page also lists screenshots taken with KOReader's own gesture (two-finger diagonal swipe) and, on a Kindle, the native ones. The QoL tab has a list to view or delete them on the device. |
+| **Automatic Wi-Fi** | | Off by default; switch it on in the QoL tab. Wi-Fi stays on only while something needs it, like in Verso. Wi-Fi drop keeps it on while it runs and Wi-Fi goes off 3 minutes after drop stops. Wi-Fi you turn on yourself stays on until the reader sleeps. Sleep turns it off at once, so it doesn't drain the battery overnight. |
 | **USB exit prompt** | Settings → Device | Kindle only. When plugged into a computer, offers to exit KOReader so the Kindle shows up as a USB drive. Never shown while asleep. If it shows up on a wall charger, use **Teach USB detection**: plug into a wall charger, then a computer, and QoL learns the difference on your model. |
 | **Lockdown** | Tools → Focus & lighting | Reading only for 30 min / 1 h / 2 h. Wi-Fi stays off (and goes off again if anything turns it on); ending early asks first. |
 | **Incognito** | Tools → Focus & lighting | No history or reading statistics for 1 / 2 / 4 h. Your statistics setting comes back afterwards, even across restarts. |
@@ -68,4 +69,5 @@ actions or ZenOS controls:
 - The **KOReader** developers, for the reader this is built on.
 - **SimpleUI**, **ZenOS** and **Project: Title**, for showing how much a plugin
   can do for KOReader's look and feel. QoL by Vai is meant to sit next to them.
-- **Verso**, whose fast USB-free workflow on Kindle gave me the idea for Wi-Fi drop.
+- **Verso**, whose fast USB-free workflow on Kindle gave me the idea for Wi-Fi drop
+  and Automatic Wi-Fi.
