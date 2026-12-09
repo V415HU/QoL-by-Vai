@@ -177,7 +177,7 @@ end
 -- The QoL tab in KOReader's top menu bar. Added to both menu layouts (file
 -- browser and reader) once, when this file loads, before any menu is built.
 local TAB_ID = "qol"
-local VERSION = "1.1"
+local VERSION = "1.1.1"
 local TAB_ORDER = {
     "qol_tab_header",
     "----------------------------",

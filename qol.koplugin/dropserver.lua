@@ -252,6 +252,8 @@ function DropServer:start()
 end
 
 function DropServer:stop()
+    for _, p in ipairs(self.pending or {}) do pcall(p.sock.close, p.sock) end
+    self.pending = {}
     if self.server then
         self.server:close()
         self.server = nil
@@ -267,19 +269,48 @@ function DropServer:idleSeconds()
     return socket.gettime() - self.last_activity
 end
 
--- Called by UIManager's event loop. Handles at most one connection per
--- call and never returns an input event.
+-- Called by UIManager's event loop. Never blocks on an idle connection:
+-- browsers open spare connections early and may send nothing on them for a
+-- while (or ever). New connections wait in a queue and are handled only
+-- once they have data. Never returns an input event.
+local MAX_PENDING = 16
+local PENDING_TIMEOUT = 20
+
 function DropServer:waitEvent()
     if not self.server then return nil end
-    local client = self.server:accept()
-    if client then
-        local ok, err = pcall(self.handleClient, self, client)
-        if not ok then
-            self.log("QoL: request failed:", err)
-            pcall(self.send, self, client, 500, "text/plain", "Internal error")
-        end
-        pcall(client.close, client)
+    self.pending = self.pending or {}
+    local now = socket.gettime()
+    for _ = 1, 4 do
+        local client = self.server:accept()
+        if not client then break end
+        client:settimeout(0)
+        table.insert(self.pending, { sock = client, since = now })
     end
+    if #self.pending == 0 then return nil end
+
+    local socks = {}
+    for i, p in ipairs(self.pending) do socks[i] = p.sock end
+    local readable = socket.select(socks, nil, 0) or {}
+    local keep = {}
+    for _, p in ipairs(self.pending) do
+        if readable[p.sock] then
+            local ok, err = pcall(self.handleClient, self, p.sock)
+            if not ok then
+                self.log("QoL: request failed:", err)
+                pcall(self.send, self, p.sock, 500, "text/plain", "Internal error")
+            end
+            pcall(p.sock.close, p.sock)
+        elseif now - p.since > PENDING_TIMEOUT then
+            pcall(p.sock.close, p.sock) -- never sent anything: close quietly
+        else
+            keep[#keep + 1] = p
+        end
+    end
+    while #keep > MAX_PENDING do
+        local old = table.remove(keep, 1)
+        pcall(old.sock.close, old.sock)
+    end
+    self.pending = keep
     return nil
 end
 
@@ -327,13 +358,13 @@ end
 function DropServer:readRequest(client)
     client:settimeout(3)
     local line = client:receive("*l")
-    if not line then return nil end
+    if not line then return nil, false end
     local method, target = line:match("^(%u+)%s+(%S+)%s+HTTP/%d%.%d$")
-    if not method then return nil end
+    if not method then return nil, true end
     local headers = {}
     for _ = 1, MAX_HEADER_LINES do
         local h = client:receive("*l")
-        if not h then return nil end
+        if not h then return nil, true end
         if h == "" then
             local path, query = target:match("^([^?]*)%??(.*)$")
             return {
@@ -346,7 +377,7 @@ function DropServer:readRequest(client)
         local k, v = h:match("^([^:]+):%s*(.-)%s*$")
         if k then headers[k:lower()] = v end
     end
-    return nil -- too many header lines
+    return nil, true -- too many header lines
 end
 
 function DropServer:cookie(req, name)
@@ -378,8 +409,9 @@ function DropServer:readSmallBody(client, req, limit)
 end
 
 function DropServer:handleClient(client)
-    local req = self:readRequest(client)
+    local req, got_line = self:readRequest(client)
     if not req then
+        if not got_line then return end -- closed without asking anything
         return self:send(client, 400, "text/plain", "Bad request")
     end
     self.last_activity = socket.gettime()
