@@ -32,7 +32,6 @@ local T = require("ffi/util").template
 
 local DropServer = require("dropserver")
 local AutoWifi = require("autowifi")
-local Zen = require("zenos")
 
 local QoL = WidgetContainer:extend{
     name = "qol",
@@ -55,7 +54,6 @@ local state = {
     teaching = false,    -- the USB detection test is running
     asleep = false,      -- between Suspend and Resume
     instance = nil,      -- the current QoL plugin instance
-    zen_tick = nil,
 }
 
 -- Settings from the plugin's earlier name ("Shelf") are copied over once,
@@ -129,10 +127,7 @@ function QoL:init()
         notify = function()
             UIManager:show(InfoMessage:new{ text = _("Wi-Fi off: not used for 3 minutes."), timeout = 3 })
         end,
-        changed = function() QoL.statusChanged() end,
     }
-    -- ZenOS Home widget. ZenOS may load after QoL: onZenOSReady registers again.
-    Zen.register(function() return state.instance end)
     if not AutoWifi.started then
         -- Once per KOReader start, after the network state has settled.
         UIManager:scheduleIn(5, function() AutoWifi.onStartup() end)
@@ -163,24 +158,6 @@ function QoL:onDispatcherRegisterActions()
     })
 end
 
-function QoL:onZenOSReady()
-    Zen.register(function() return state.instance end)
-end
-QoL.onZenUIReady = QoL.onZenOSReady
-
--- Something shown in the status line changed: redraw the ZenOS widget, and
--- keep a Wi-Fi countdown in it current once a minute.
-function QoL.statusChanged()
-    if not Zen.available() then return end
-    Zen.refresh()
-    if AutoWifi.off_at and not state.zen_tick then
-        state.zen_tick = function()
-            state.zen_tick = nil
-            QoL.statusChanged()
-        end
-        UIManager:scheduleIn(60, state.zen_tick)
-    end
-end
 
 -- ZenOS's plugin picker (Controls, Launcher) opens plugins through a
 -- method called launch.
@@ -237,20 +214,17 @@ end
 function QoL:onQoLLockdown()
     local Focus = require("focus")
     if Focus.lockdownActive() then Focus.confirmEndLockdown() else Focus.startLockdown(60, self) end
-    QoL.statusChanged()
     return true
 end
 
 function QoL:onQoLIncognito()
     local Focus = require("focus")
     if Focus.incognitoActive() then Focus.endIncognito(self.ui) else Focus.startIncognito(120, self.ui) end
-    QoL.statusChanged()
     return true
 end
 
 function QoL:onQoLSpeedProfile()
     self:toggleSpeedProfile()
-    QoL.statusChanged()
     return true
 end
 
@@ -286,7 +260,7 @@ end
 -- The QoL tab in KOReader's top menu bar. Added to both menu layouts (file
 -- browser and reader) once, when this file loads, before any menu is built.
 local TAB_ID = "qol"
-local VERSION = "1.3"
+local VERSION = "1.3.1"
 local TAB_ORDER = {
     "qol_tab_header",
     "----------------------------",
@@ -326,7 +300,21 @@ installTab()
 -- Our own tab icon (qol.svg in this plugin's folder). KOReader looks icons
 -- up by name relative to its icon folders, so point there from
 -- resources/icons/mdlight; fall back to a built-in icon if that fails.
+-- KOReader only searches koreader/icons for named icons if that folder
+-- existed when it started. Note that now, before installIcon may create it.
+local USER_ICONS_AT_START = (function()
+    local ok, dir = pcall(function() return require("datastorage"):getDataDir() .. "/icons" end)
+    return ok and lfs.attributes(dir, "mode") == "directory"
+end)()
+
 local function tabIcon(plugin_path)
+    -- Installed as a named icon (see installIcon): load it like any built-in
+    -- icon, so menus and UI plugins size and place it the normal way.
+    local named = USER_ICONS_AT_START and pcall(function()
+        local dir = require("datastorage"):getDataDir() .. "/icons"
+        assert(lfs.attributes(dir .. "/qol_by_vai.svg", "mode") == "file")
+    end)
+    if named then return "qol_by_vai" end
     local ok, icon = pcall(function()
         if not plugin_path then return nil end
         local base = "resources/icons/mdlight"
@@ -606,7 +594,6 @@ function QoL:showOwnQoLMenu()
         show_parent = container,
         close_callback = function()
             UIManager:close(container)
-            QoL.statusChanged()
         end,
     }
     UIManager:show(container)
@@ -901,7 +888,6 @@ function QoL:startDrop()
     end
     state.drop = server
     AutoWifi.hold("drop")
-    QoL.statusChanged()
     UIManager:insertZMQ(server)
     state.idle_check = function()
         if not state.drop then return end
@@ -933,7 +919,6 @@ function QoL.stopDrop()
         state.drop = nil
         kindleFirewall("D", port)
         AutoWifi.release("drop")
-        QoL.statusChanged()
     end
 end
 
@@ -1420,6 +1405,32 @@ end
 -- USB: offer to exit KOReader so the Kindle can become a USB drive
 ---------------------------------------------------------------------------
 
+-- Quit KOReader completely, so the Kindle can become a USB drive.
+-- KOReader quits once no screen is left open. UI plugins can keep screens
+-- of their own open (ZenOS's Home, for one), so:
+--   1. with ZenOS, exit the way its own Exit button does: close its screens
+--      first, then send Exit;
+--   2. otherwise send Exit as usual;
+--   3. if KOReader is somehow still running 2 s later, quit it directly
+--      (settings were already saved when the file browser/reader closed).
+function QoL.exitKOReader(ui)
+    local zen_plugin = rawget(_G, "__ZEN_UI_PLUGIN")
+    local zen_shutdown = package.loaded["common/shutdown"]
+    local done = false
+    if zen_plugin and type(zen_shutdown) == "table" and type(zen_shutdown.broadcastExit) == "function" then
+        logger.info("QoL: exiting for USB through ZenOS's exit")
+        done = pcall(zen_shutdown.broadcastExit, zen_plugin)
+    end
+    if not done then
+        logger.info("QoL: exiting for USB")
+        if ui then ui:handleEvent(Event:new("Exit")) else UIManager:broadcastEvent(Event:new("Exit")) end
+    end
+    UIManager:scheduleIn(2, function()
+        logger.info("QoL: KOReader still running 2 s after Exit for USB, quitting directly")
+        UIManager:quit()
+    end)
+end
+
 -- "computer", "charger" or nil (unknown), from the USB controller's state.
 local function usbPeer()
     return require("usbdetect").peer(settings().usb_rule)
@@ -1446,7 +1457,7 @@ function QoL:onCharging()
             ok_callback = function()
                 state.usb_dialog = nil
                 self.stopDrop()
-                self.ui:handleEvent(Event:new("Exit"))
+                QoL.exitKOReader(self.ui)
             end,
             cancel_callback = function() state.usb_dialog = nil end,
         }
