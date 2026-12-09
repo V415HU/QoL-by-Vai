@@ -1,0 +1,1134 @@
+--[[
+QoL (add-on): small extras for KOReader that leave the interface alone,
+so it works next to SimpleUI or any other UI plugin.
+
+Where things are
+  Settings                → Speed profile
+  Settings → Network      → Wi-Fi drop (send books from a computer)
+  Settings → Device       → Ask to exit for USB (Kindle)
+  Tools                   → Focus & lighting (Lockdown, Incognito, schedule)
+  Tools → More tools      → Declutter plugins
+
+Actions (for gestures or SimpleUI quick actions)
+  QoL: Wi-Fi drop · QoL: Lockdown 1 hour · QoL: Incognito 2 hours
+  QoL: Speed profile on/off
+
+QoL does not patch any screen, bar, menu style or swipe.
+]]
+
+local ConfirmBox = require("ui/widget/confirmbox")
+local Device = require("device")
+local Dispatcher = require("dispatcher")
+local Event = require("ui/event")
+local InfoMessage = require("ui/widget/infomessage")
+local NetworkMgr = require("ui/network/manager")
+local UIManager = require("ui/uimanager")
+local WidgetContainer = require("ui/widget/container/widgetcontainer")
+local lfs = require("libs/libkoreader-lfs")
+local logger = require("logger")
+local util = require("util")
+local _ = require("gettext")
+local T = require("ffi/util").template
+
+local DropServer = require("dropserver")
+
+local QoL = WidgetContainer:extend{
+    name = "qol",
+    is_doc_only = false,
+}
+
+local SETTINGS_KEY = "qol"
+local DEFAULTS = {
+    port = 8080,
+    usb_prompt = true,
+    speed_backup = nil, -- set while the speed profile is on
+}
+local IDLE_STOP_SECONDS = 10 * 60
+
+-- Survives the reader <-> file browser switch (plugins are re-created).
+local state = {
+    drop = nil, drop_dialog = nil, idle_check = nil,
+    usb_dialog = nil,
+    usb_asked = false,   -- already asked for this plug-in
+    teaching = false,    -- the USB detection test is running
+    asleep = false,      -- between Suspend and Resume
+}
+
+-- Settings from the plugin's earlier name ("Shelf") are copied over once,
+-- including the speed profile's undo data.
+local function migrateFromShelf()
+    if G_reader_settings:readSetting(SETTINGS_KEY) ~= nil then return end
+    local old = G_reader_settings:readSetting("shelf")
+    if type(old) ~= "table" then return end
+    local copy = {}
+    for k, v in pairs(old) do copy[k] = v end
+    G_reader_settings:saveSetting(SETTINGS_KEY, copy)
+end
+
+local function settings()
+    local s = G_reader_settings:readSetting(SETTINGS_KEY) or {}
+    for k, v in pairs(DEFAULTS) do
+        if s[k] == nil then s[k] = v end
+    end
+    return s
+end
+
+local function saveSettings(s)
+    G_reader_settings:saveSetting(SETTINGS_KEY, s)
+end
+
+---------------------------------------------------------------------------
+-- Lifecycle
+---------------------------------------------------------------------------
+
+local old_plugin_warned = false
+
+-- The old "Shelf" plugin still installed would add a second set of menu
+-- entries; say so once per start.
+local function warnOldShelf()
+    if old_plugin_warned then return end
+    old_plugin_warned = true
+    local disabled = G_reader_settings:readSetting("plugins_disabled") or {}
+    if disabled["shelf"] then return end
+    local DataStorage = require("datastorage")
+    for _k, root in ipairs({ "plugins", DataStorage:getDataDir() .. "/plugins" }) do
+        if lfs.attributes(root .. "/shelf.koplugin", "mode") == "directory" then
+            UIManager:nextTick(function()
+                UIManager:show(InfoMessage:new{
+                    text = _("QoL by Vai replaces the Shelf plugin.\n\nDelete the shelf.koplugin folder from koreader/plugins (or turn Shelf off in Plugin management) so its menu entries don't show up twice. Your settings have been copied over."),
+                })
+            end)
+            return
+        end
+    end
+end
+
+function QoL:init()
+    migrateFromShelf()
+    warnOldShelf()
+    self:onDispatcherRegisterActions()
+    -- A goal-based lockdown from the older QoL plugin can't end here (no reading
+    -- goal in the add-on), so don't let it linger.
+    local s = settings()
+    if s.focus and s.focus.lockdown and s.focus.lockdown.goal then
+        s.focus.lockdown = nil
+        saveSettings(s)
+    end
+    self.ui.menu:registerToMainMenu(self)
+    local ok, err = pcall(function() require("focus").attach(self.ui, settings, saveSettings) end)
+    if not ok then logger.err("QoL: focus not attached:", err) end
+end
+
+function QoL:onDispatcherRegisterActions()
+    Dispatcher:registerAction("qol_drop", {
+        category = "none", event = "QoLDrop", title = _("QoL: Wi-Fi drop"), general = true,
+    })
+    Dispatcher:registerAction("qol_lockdown", {
+        category = "none", event = "QoLLockdown", title = _("QoL: Lockdown 1 hour"), general = true,
+    })
+    Dispatcher:registerAction("qol_incognito", {
+        category = "none", event = "QoLIncognito", title = _("QoL: Incognito 2 hours"), general = true,
+    })
+    Dispatcher:registerAction("qol_speed", {
+        category = "none", event = "QoLSpeedProfile", title = _("QoL: Speed profile on/off"), general = true,
+    })
+end
+
+function QoL:onQoLLockdown()
+    local Focus = require("focus")
+    if Focus.lockdownActive() then Focus.confirmEndLockdown() else Focus.startLockdown(60, self) end
+    return true
+end
+
+function QoL:onQoLIncognito()
+    local Focus = require("focus")
+    if Focus.incognitoActive() then Focus.endIncognito(self.ui) else Focus.startIncognito(120, self.ui) end
+    return true
+end
+
+function QoL:onQoLSpeedProfile()
+    self:toggleSpeedProfile()
+    return true
+end
+
+function QoL:onSuspend()
+    state.asleep = true
+    self.stopDrop()
+    if state.usb_dialog then
+        UIManager:close(state.usb_dialog)
+        state.usb_dialog = nil
+    end
+end
+function QoL:onExit() self.stopDrop() end
+
+function QoL:onNetworkConnected()
+    pcall(function() require("focus").onNetworkConnected() end)
+end
+
+function QoL:onResume()
+    state.asleep = false
+    pcall(function() require("focus").tick() end)
+end
+
+---------------------------------------------------------------------------
+-- Menu: entries placed inside KOReader's own sections
+---------------------------------------------------------------------------
+
+-- The QoL tab in KOReader's top menu bar. Added to both menu layouts (file
+-- browser and reader) once, when this file loads, before any menu is built.
+local TAB_ID = "qol"
+local VERSION = "1.0"
+local TAB_ORDER = {
+    "qol_tab_header",
+    "----------------------------",
+    "qol_tab_drop",
+    "----------------------------",
+    "qol_tab_lockdown",
+    "qol_tab_incognito",
+    "qol_tab_schedule",
+    "----------------------------",
+    "qol_tab_speed",
+    "qol_tab_usb",
+    "qol_tab_declutter",
+    "----------------------------",
+    "qol_tab_also_in_menus",
+    "qol_tab_about",
+}
+
+local function installTab()
+    for _k, module in ipairs({ "ui/elements/filemanager_menu_order", "ui/elements/reader_menu_order" }) do
+        local ok, order = pcall(require, module)
+        if ok and type(order) == "table" and type(order["KOMenu:menu_buttons"]) == "table" then
+            local buttons = order["KOMenu:menu_buttons"]
+            local present = false
+            for _j, id in ipairs(buttons) do if id == TAB_ID then present = true end end
+            if not present then
+                -- just before the last tab (KOReader's main menu)
+                table.insert(buttons, math.max(1, #buttons), TAB_ID)
+            end
+            order[TAB_ID] = TAB_ORDER
+        end
+    end
+end
+installTab()
+
+-- Our own tab icon (qol.svg in this plugin's folder). KOReader looks icons
+-- up by name relative to its icon folders, so point there from
+-- resources/icons/mdlight; fall back to a built-in icon if that fails.
+local function tabIcon(plugin_path)
+    local ok, icon = pcall(function()
+        if not plugin_path then return nil end
+        local base = "resources/icons/mdlight"
+        local rel
+        if plugin_path:sub(1, 1) == "/" then
+            rel = string.rep("../", 16) .. plugin_path:sub(2) .. "/qol"
+        else
+            rel = "../../../" .. plugin_path .. "/qol"
+        end
+        if lfs.attributes(base .. "/" .. rel .. ".svg", "mode") == "file" then return rel end
+        return nil
+    end)
+    return (ok and icon) or "star.full"
+end
+
+-- Every QoL setting, defined once. Placed in the QoL tab, and (if turned
+-- on) also in KOReader's own sections.
+-- One line: what QoL is doing right now.
+function QoL:statusSummary()
+    local Focus = require("focus")
+    local parts = {}
+    if self:isDropRunning() then parts[#parts + 1] = _("Wi-Fi drop running") end
+    if Focus.lockdownActive() then parts[#parts + 1] = Focus.lockdownText() end
+    if Focus.incognitoActive() then parts[#parts + 1] = _("Incognito") end
+    if self:isSpeedProfileOn() then parts[#parts + 1] = _("Speed profile") end
+    if #parts == 0 then return _("all quiet") end
+    return table.concat(parts, " · ")
+end
+
+local function withStatus(label, status)
+    if status and status ~= "" then return label .. "  ·  " .. status end
+    return label
+end
+
+function QoL:menuDefinitions()
+    local defs = {}
+    local Focus = require("focus")
+    defs.header = {
+        text_func = function() return withStatus(_("QoL by Vai"), self:statusSummary()) end,
+        font_func = function(size) return require("ui/font"):getFace("tfont", size) end,
+        keep_menu_open = true,
+        callback = function() self:showAbout() end,
+    }
+    defs.about = {
+        text = _("About QoL by Vai"),
+        callback = function() self:showAbout() end,
+    }
+    defs.speed = {
+        text = _("Speed profile"),
+        help_text = _("QoL by Vai: makes KOReader feel faster on slow e-readers. Fewer full refreshes, no cover images in the file browser, publisher styles off for new books, and a few rarely used plugins off. Turning it off restores your previous settings.\n\nWith ZenOS or Project: Title, the library view is left to them."),
+        checked_func = function() return self:isSpeedProfileOn() end,
+        callback = function() self:toggleSpeedProfile() end,
+    }
+    defs.drop = {
+        text_func = function()
+            return withStatus(_("Wi-Fi drop: send books"), self:isDropRunning() and _("running") or nil)
+        end,
+        sub_item_table = {
+            {
+                text_func = function() return self:isDropRunning() and _("Show address, PIN and QR code") or _("Start Wi-Fi drop") end,
+                callback = function() self:onQoLDrop() end,
+            },
+            {
+                text = _("Stop Wi-Fi drop"),
+                enabled_func = function() return self:isDropRunning() end,
+                callback = function() self.stopDrop() end,
+            },
+            {
+                text_func = function()
+                    local n = #(settings().drop_log or {})
+                    return n > 0 and T(_("Transfer log (%1)"), n) or _("Transfer log")
+                end,
+                callback = function() self:showTransferLog() end,
+            },
+            {
+                text = _("Clear transfer log"),
+                enabled_func = function() return #(settings().drop_log or {}) > 0 end,
+                keep_menu_open = true,
+                callback = function(touchmenu_instance)
+                    local s = settings()
+                    s.drop_log = nil
+                    saveSettings(s)
+                    if touchmenu_instance then touchmenu_instance:updateItems() end
+                end,
+            },
+            {
+                text_func = function() return T(_("Port: %1"), settings().port) end,
+                keep_menu_open = true,
+                callback = function(touchmenu_instance) self:choosePort(touchmenu_instance) end,
+            },
+        },
+    }
+    defs.usb = {
+        text_func = function()
+            local st = settings()
+            local status = not st.usb_prompt and _("off") or (st.usb_rule and _("learned") or nil)
+            return withStatus(_("USB prompt"), status)
+        end,
+        enabled_func = function() return Device:isKindle() end,
+        sub_item_table = {
+            {
+                text = _("Ask to exit KOReader when plugged into a computer"),
+                help_text = _("QoL by Vai, Kindle only. KOReader can't run while the Kindle shows up as a USB drive. When enabled, plugging into a computer asks whether to exit KOReader so you can copy files."),
+                checked_func = function() return settings().usb_prompt end,
+                callback = function()
+                    local s = settings()
+                    s.usb_prompt = not s.usb_prompt
+                    saveSettings(s)
+                end,
+            },
+            {
+                text_func = function()
+                    return settings().usb_rule and _("Teach USB detection again") or _("Teach USB detection (charger vs computer)")
+                end,
+                help_text = _("If the prompt shows up on a wall charger: plug into a wall charger, then a computer, when asked. QoL compares the two and remembers the difference."),
+                callback = function() self:teachUSB() end,
+            },
+            {
+                text = _("Forget learned USB detection"),
+                enabled_func = function() return settings().usb_rule ~= nil end,
+                callback = function()
+                    local s = settings()
+                    s.usb_rule = nil
+                    saveSettings(s)
+                end,
+            },
+        },
+    }
+    local focus = self:focusMenu()
+    defs.lockdown = focus[1]
+    defs.lockdown.text_func = function()
+        local f = Focus.lockdownActive() and Focus.lockdownText()
+        return withStatus(_("Lockdown"), f and f:gsub("^Lockdown ", "") or nil)
+    end
+    defs.incognito = focus[2]
+    defs.incognito.text_func = function()
+        return withStatus(_("Incognito"), Focus.incognitoActive() and _("on") or nil)
+    end
+    local schedule_items = {}
+    for i = 3, #focus do schedule_items[#schedule_items + 1] = focus[i] end
+    defs.schedule = {
+        text_func = function()
+            local sch = Focus.schedule()
+            if not sch.enabled then return _("Lighting schedule") end
+            return withStatus(_("Lighting schedule"), Focus.periodAt() == "day" and _("day light") or _("evening light"))
+        end,
+        sub_item_table = schedule_items,
+    }
+    defs.focus = {
+        text = _("Focus & lighting"),
+        sub_item_table_func = function() return self:focusMenu() end,
+    }
+    defs.declutter = {
+        text = _("Declutter plugins"),
+        callback = function()
+            require("declutter"):show(settings, saveSettings)
+        end,
+    }
+    defs.also_in_menus = {
+        text = _("Also show these in KOReader's own menus"),
+        help_text = _("Adds Speed profile to Settings, Wi-Fi drop to Settings → Network, USB to Settings → Device, Focus & lighting to Tools and Declutter to Tools → More tools. Takes effect next time the menu opens."),
+        checked_func = function() return settings().also_in_menus end,
+        callback = function()
+            local s = settings()
+            s.also_in_menus = not s.also_in_menus
+            saveSettings(s)
+        end,
+    }
+    return defs
+end
+
+local function copyDef(def, extra)
+    local t = {}
+    for k, v in pairs(def) do t[k] = v end
+    for k, v in pairs(extra or {}) do t[k] = v end
+    return t
+end
+
+function QoL:addToMainMenu(menu_items)
+    local defs = self:menuDefinitions()
+    -- The QoL tab
+    menu_items[TAB_ID] = { icon = tabIcon(self.path) }
+    for _k, id in ipairs(TAB_ORDER) do
+        local key = id:match("^qol_tab_(.+)$")
+        if key and defs[key] then menu_items[id] = copyDef(defs[key]) end
+    end
+    -- Optional extra entries in KOReader's own sections
+    if settings().also_in_menus then
+        menu_items.qol_speed = copyDef(defs.speed, { sorting_hint = "setting" })
+        menu_items.qol_drop = copyDef(defs.drop, { sorting_hint = "network" })
+        menu_items.qol_usb = copyDef(defs.usb, { sorting_hint = "device" })
+        menu_items.qol_focus = copyDef(defs.focus, { sorting_hint = "tools" })
+        menu_items.qol_declutter = copyDef(defs.declutter, { sorting_hint = "more_tools" })
+    end
+end
+
+-- Full-screen About page with the QoL by Vai logo. Tap to close.
+function QoL:showAbout()
+    local ok, err = pcall(function()
+        local Blitbuffer = require("ffi/blitbuffer")
+        local CenterContainer = require("ui/widget/container/centercontainer")
+        local Font = require("ui/font")
+        local FrameContainer = require("ui/widget/container/framecontainer")
+        local Geom = require("ui/geometry")
+        local GestureRange = require("ui/gesturerange")
+        local ImageWidget = require("ui/widget/imagewidget")
+        local InputContainer = require("ui/widget/container/inputcontainer")
+        local TextBoxWidget = require("ui/widget/textboxwidget")
+        local VerticalGroup = require("ui/widget/verticalgroup")
+        local VerticalSpan = require("ui/widget/verticalspan")
+        local Screen = Device.screen
+        local W, H = Screen:getWidth(), Screen:getHeight()
+        local text_w = math.floor(W * 0.8)
+        local logo_side = math.floor(math.min(W, H) * 0.45)
+        local group = VerticalGroup:new{ align = "center" }
+        local logo_file = self.path and (self.path .. "/logo.svg")
+        if logo_file and lfs.attributes(logo_file, "mode") == "file" then
+            group[#group + 1] = ImageWidget:new{ file = logo_file, width = logo_side, height = logo_side, scale_factor = 0, alpha = true }
+            group[#group + 1] = VerticalSpan:new{ width = Screen:scaleBySize(24) }
+        else
+            group[#group + 1] = TextBoxWidget:new{ text = _("QoL by Vai"), face = Font:getFace("tfont", 32), width = text_w, alignment = "center", bold = true }
+        end
+        group[#group + 1] = TextBoxWidget:new{
+            text = T(_("Version %1"), VERSION),
+            face = Font:getFace("smallinfofont", 16), width = text_w, alignment = "center",
+            fgcolor = Blitbuffer.COLOR_DARK_GRAY,
+        }
+        group[#group + 1] = VerticalSpan:new{ width = Screen:scaleBySize(18) }
+        group[#group + 1] = TextBoxWidget:new{
+            text = _("Small quality-of-life extras for KOReader:\nWi-Fi drop, Lockdown, Incognito, lighting schedule, speed profile, USB prompt and plugin declutter."),
+            face = Font:getFace("cfont", 18), width = text_w, alignment = "center",
+        }
+        group[#group + 1] = VerticalSpan:new{ width = Screen:scaleBySize(18) }
+        group[#group + 1] = TextBoxWidget:new{
+            text = T(_("Right now: %1"), self:statusSummary()),
+            face = Font:getFace("cfont", 16), width = text_w, alignment = "center",
+        }
+        group[#group + 1] = VerticalSpan:new{ width = Screen:scaleBySize(30) }
+        group[#group + 1] = TextBoxWidget:new{
+            text = _("Tap anywhere to close"),
+            face = Font:getFace("smallinfofont", 14), width = text_w, alignment = "center",
+            fgcolor = Blitbuffer.COLOR_DARK_GRAY,
+        }
+        local About = InputContainer:extend{ covers_fullscreen = true }
+        function About:init()
+            self.dimen = Geom:new{ x = 0, y = 0, w = W, h = H }
+            self.ges_events = { TapCloseAbout = { GestureRange:new{ ges = "tap", range = self.dimen } } }
+            if Device:hasKeys() then self.key_events = { Close = { { Device.input.group.Back } } } end
+            self[1] = FrameContainer:new{
+                width = W, height = H, padding = 0, bordersize = 0, background = Blitbuffer.COLOR_WHITE,
+                CenterContainer:new{ dimen = Geom:new{ w = W, h = H }, group },
+            }
+        end
+        function About:onTapCloseAbout() return self:onClose() end
+        function About:onClose() UIManager:close(self); return true end
+        function About:onShow() UIManager:setDirty(self, "full") end
+        UIManager:show(About:new{})
+    end)
+    if not ok then
+        logger.warn("QoL: about screen failed:", err)
+        UIManager:show(InfoMessage:new{ text = T(_("QoL by Vai %1\n\n%2"), VERSION, self:statusSummary()) })
+    end
+end
+
+function QoL:choosePort(touchmenu_instance)
+    local SpinWidget = require("ui/widget/spinwidget")
+    UIManager:show(SpinWidget:new{
+        title_text = _("Wi-Fi drop port"),
+        info_text = _("Use a port above 1024. Change it only if 8080 is taken."),
+        value = settings().port,
+        value_min = 1025,
+        value_max = 65535,
+        default_value = DEFAULTS.port,
+        callback = function(spin)
+            local s = settings()
+            s.port = spin.value
+            saveSettings(s)
+            if touchmenu_instance then touchmenu_instance:updateItems() end
+        end,
+    })
+end
+
+---------------------------------------------------------------------------
+-- Focus & lighting menu
+---------------------------------------------------------------------------
+
+function QoL:focusMenu()
+    local Focus = require("focus")
+    local ui = self.ui
+    local function lockdownItem(minutes, label)
+        return {
+            text = label,
+            enabled_func = function() return not Focus.lockdownActive() end,
+            callback = function() Focus.startLockdown(minutes, self) end,
+        }
+    end
+    local function incognitoItem(minutes, label)
+        return {
+            text = label,
+            enabled_func = function() return not Focus.incognitoActive() end,
+            callback = function() Focus.startIncognito(minutes, ui) end,
+        }
+    end
+    local function timeItem(key, label)
+        return {
+            text_func = function()
+                local t = Focus.schedule()[key]
+                return T("%1: %2", label, string.format("%02d:%02d", t.hour, t.min))
+            end,
+            keep_menu_open = true,
+            callback = function(touchmenu_instance)
+                local DateTimeWidget = require("ui/widget/datetimewidget")
+                local t = Focus.schedule()[key]
+                UIManager:show(DateTimeWidget:new{
+                    title_text = label,
+                    hour = t.hour,
+                    min = t.min,
+                    ok_text = _("Set"),
+                    callback = function(time)
+                        local sch = Focus.schedule()
+                        sch[key] = { hour = time.hour, min = time.min }
+                        sch.last_period = nil
+                        saveSettings(settings())
+                        Focus.tick()
+                        if touchmenu_instance then touchmenu_instance:updateItems() end
+                    end,
+                })
+            end,
+        }
+    end
+    local function captureItem(which, label)
+        return {
+            text_func = function()
+                local p = Focus.schedule()[which]
+                if not p then return T(_("%1: use current light"), label) end
+                local parts = {}
+                if p.light ~= nil then parts[#parts + 1] = p.light == 0 and _("light off") or T(_("light %1"), p.light) end
+                if p.warmth ~= nil then parts[#parts + 1] = T(_("warmth %1"), p.warmth) end
+                parts[#parts + 1] = p.night and _("night mode") or _("normal")
+                return T("%1: %2", label, table.concat(parts, ", "))
+            end,
+            keep_menu_open = true,
+            help_text = _("Set the light, warmth and night mode the way you want them, then tap this to save them."),
+            callback = function(touchmenu_instance)
+                Focus.captureCurrent(which)
+                if touchmenu_instance then touchmenu_instance:updateItems() end
+            end,
+        }
+    end
+    return {
+        {
+            text_func = function() return Focus.lockdownText() or _("Lockdown: reading only") end,
+            help_text = _("Wi-Fi stays off (if anything turns it on, it goes off again) and Wi-Fi drop is blocked until the time is up."),
+            sub_item_table = {
+                lockdownItem(30, _("30 minutes")),
+                lockdownItem(60, _("1 hour")),
+                lockdownItem(120, _("2 hours")),
+                {
+                    text = _("End lockdown early…"),
+                    enabled_func = function() return Focus.lockdownActive() end,
+                    callback = function() Focus.confirmEndLockdown() end,
+                },
+            },
+        },
+        {
+            text_func = function()
+                return Focus.incognitoActive() and _("Incognito: on") or _("Incognito: no history or stats")
+            end,
+            sub_item_table = {
+                incognitoItem(60, _("1 hour")),
+                incognitoItem(120, _("2 hours")),
+                incognitoItem(240, _("4 hours")),
+                {
+                    text = _("Turn off now"),
+                    enabled_func = function() return Focus.incognitoActive() end,
+                    callback = function() Focus.endIncognito(ui) end,
+                },
+            },
+            separator = true,
+        },
+        {
+            text = _("Lighting schedule"),
+            checked_func = function() return Focus.schedule().enabled end,
+            callback = function()
+                local sch = Focus.schedule()
+                sch.enabled = not sch.enabled
+                sch.last_period = nil
+                saveSettings(settings())
+                Focus.tick()
+            end,
+        },
+        timeItem("day_start", _("Day starts")),
+        timeItem("evening_start", _("Evening starts")),
+        captureItem("day", _("Day")),
+        captureItem("evening", _("Evening")),
+    }
+end
+
+---------------------------------------------------------------------------
+-- Wi-Fi drop
+---------------------------------------------------------------------------
+
+function QoL:isDropRunning()
+    return state.drop ~= nil and state.drop:isRunning()
+end
+
+-- Opening a UDP "connection" sends nothing; it only picks the interface.
+local function localIp()
+    local ok, ip = pcall(function()
+        local socket = require("socket")
+        local udp = socket.udp()
+        udp:setpeername("192.0.2.1", 9) -- TEST-NET address, never contacted
+        local addr = udp:getsockname()
+        udp:close()
+        return addr
+    end)
+    if ok and ip and ip ~= "0.0.0.0" and ip ~= "127.0.0.1" then return ip end
+    return nil
+end
+
+local function libraryRoot()
+    local home = G_reader_settings:readSetting("home_dir")
+    if home and lfs.attributes(home, "mode") == "directory" then return home end
+    return require("apps/filemanager/filemanagerutil").getDefaultDir()
+end
+
+local function kindleFirewall(action, port)
+    if not Device:isKindle() then return end
+    os.execute(string.format(
+        "iptables -%s INPUT -p tcp --dport %d -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT 2>/dev/null",
+        action, port))
+    os.execute(string.format(
+        "iptables -%s OUTPUT -p tcp --sport %d -m conntrack --ctstate ESTABLISHED -j ACCEPT 2>/dev/null",
+        action, port))
+end
+
+function QoL:onQoLDrop()
+    if require("focus").blockedByLockdown() then return true end
+    if self:isDropRunning() then
+        self:showDropDialog()
+        return true
+    end
+    NetworkMgr:runWhenOnline(function() self:startDrop() end)
+    return true
+end
+
+function QoL:startDrop()
+    if self:isDropRunning() then return self:showDropDialog() end
+    local s = settings()
+    local root = libraryRoot()
+    local server = DropServer.new{
+        root = root,
+        lfs = lfs,
+        port = s.port,
+        page = require("webpage"),
+        device = Device.model or "KOReader",
+        diskFree = function(path)
+            local usage = util.diskUsage(path)
+            return usage and usage.available
+        end,
+        onChange = function(event, path, info) self:onDropChange(event, path, info) end,
+        getLog = function() return QoL.transferLogForPage() end,
+        icon = (function()
+            local f = self.path and io.open(self.path .. "/qol.svg", "r")
+            if not f then return nil end
+            local svg = f:read("*a"); f:close()
+            return svg
+        end)(),
+        log = function(...) logger.dbg(...) end,
+    }
+    kindleFirewall("A", s.port)
+    local ok, err = server:start()
+    if not ok then
+        kindleFirewall("D", s.port)
+        UIManager:show(InfoMessage:new{
+            text = T(_("Could not start Wi-Fi drop on port %1:\n%2\n\nTry another port in Settings → Network → Wi-Fi drop."), s.port, tostring(err)),
+        })
+        return
+    end
+    state.drop = server
+    UIManager:insertZMQ(server)
+    state.idle_check = function()
+        if not state.drop then return end
+        if state.drop:idleSeconds() >= IDLE_STOP_SECONDS then
+            QoL.stopDrop()
+            UIManager:show(InfoMessage:new{ text = _("Wi-Fi drop stopped after 10 minutes without activity."), timeout = 4 })
+        else
+            UIManager:scheduleIn(60, state.idle_check)
+        end
+    end
+    UIManager:scheduleIn(60, state.idle_check)
+    self:showDropDialog()
+end
+
+function QoL.stopDrop()
+    if state.idle_check then
+        UIManager:unschedule(state.idle_check)
+        state.idle_check = nil
+    end
+    if state.drop_dialog then
+        UIManager:close(state.drop_dialog)
+        state.drop_dialog = nil
+    end
+    if state.drop then
+        local port = state.drop.port
+        UIManager:removeZMQ(state.drop)
+        state.drop:stop()
+        state.drop = nil
+        kindleFirewall("D", port)
+    end
+end
+
+function QoL:showDropDialog()
+    if not state.drop then return end
+    local ip = localIp()
+    local address = ip and string.format("http://%s:%d", ip, state.drop.port)
+        or T(_("this device's IP address, port %1"), state.drop.port)
+    if state.drop_dialog then UIManager:close(state.drop_dialog) end
+    state.drop_dialog = ConfirmBox:new{
+        text = T(_("Wi-Fi drop is on.\n\nOn a computer or phone on the same Wi-Fi, open:\n%1\n\nPIN: %2\n\nBooks go to: %3\nIt stops by itself after 10 minutes without activity."),
+            address, state.drop.pin, state.drop.root),
+        ok_text = _("Stop"),
+        cancel_text = _("Keep running"),
+        ok_callback = function()
+            state.drop_dialog = nil
+            QoL.stopDrop()
+        end,
+        cancel_callback = function() state.drop_dialog = nil end,
+        other_buttons_first = true,
+        other_buttons = ip and {
+            {
+                {
+                    text = _("Show QR code"),
+                    callback = function()
+                        state.drop_dialog = nil -- ConfirmBox closes itself
+                        self:showDropQR(ip)
+                    end,
+                },
+            },
+        } or nil,
+    }
+    UIManager:show(state.drop_dialog)
+end
+
+-- The address with the PIN after "#": a phone that scans it signs in by
+-- itself. Browsers never send the part after "#" over the network, and
+-- the page removes it from the address bar after signing in.
+function QoL.dropQRText(ip, port, pin)
+    return string.format("http://%s:%d/#pin=%s", ip, port, pin)
+end
+
+-- A full-screen QR code, drawn at a fixed large size (some KOReader
+-- versions draw their QR pop-up very small). Tap anywhere to close.
+function QoL:showDropQR(ip)
+    if not state.drop then return end
+    local text = QoL.dropQRText(ip, state.drop.port, state.drop.pin)
+    local title = T(_("Scan to open Wi-Fi drop (PIN %1 included)"), state.drop.pin)
+    local function back()
+        if state.drop then UIManager:nextTick(function() self:showDropDialog() end) end
+    end
+    local ok, err = pcall(function()
+        local Blitbuffer = require("ffi/blitbuffer")
+        local CenterContainer = require("ui/widget/container/centercontainer")
+        local Font = require("ui/font")
+        local FrameContainer = require("ui/widget/container/framecontainer")
+        local Geom = require("ui/geometry")
+        local GestureRange = require("ui/gesturerange")
+        local InputContainer = require("ui/widget/container/inputcontainer")
+        local QRWidget = require("ui/widget/qrwidget")
+        local TextBoxWidget = require("ui/widget/textboxwidget")
+        local VerticalGroup = require("ui/widget/verticalgroup")
+        local VerticalSpan = require("ui/widget/verticalspan")
+        local Screen = Device.screen
+        local W, H = Screen:getWidth(), Screen:getHeight()
+        local side = math.floor(math.min(W, H) * 0.8)
+        local text_w = math.floor(W * 0.9)
+        local gap = Screen:scaleBySize(16)
+        local qr = QRWidget:new{ text = text, width = side, height = side }
+        if not qr.image then error("QR encoding failed") end
+        local QRScreen = InputContainer:extend{ covers_fullscreen = true }
+        function QRScreen:init()
+            self.dimen = Geom:new{ x = 0, y = 0, w = W, h = H }
+            self.ges_events = { TapCloseQR = { GestureRange:new{ ges = "tap", range = self.dimen } } }
+            if Device:hasKeys() then self.key_events = { Close = { { Device.input.group.Back } } } end
+            self[1] = FrameContainer:new{
+                width = W, height = H, padding = 0, bordersize = 0,
+                background = Blitbuffer.COLOR_WHITE,
+                CenterContainer:new{
+                    dimen = Geom:new{ w = W, h = H },
+                    VerticalGroup:new{
+                        align = "center",
+                        TextBoxWidget:new{ text = title, face = Font:getFace("tfont", 20), width = text_w, alignment = "center", bold = true },
+                        VerticalSpan:new{ width = gap },
+                        qr,
+                        VerticalSpan:new{ width = gap },
+                        TextBoxWidget:new{ text = text:gsub("#.*$", ""), face = Font:getFace("cfont", 18), width = text_w, alignment = "center" },
+                        VerticalSpan:new{ width = gap / 2 },
+                        TextBoxWidget:new{ text = _("Tap anywhere to close"), face = Font:getFace("smallinfofont", 15), width = text_w, alignment = "center", fgcolor = Blitbuffer.COLOR_DARK_GRAY },
+                    },
+                },
+            }
+        end
+        function QRScreen:onTapCloseQR() self:onClose(); return true end
+        function QRScreen:onClose()
+            UIManager:close(self)
+            back()
+            return true
+        end
+        function QRScreen:onShow() UIManager:setDirty(self, "full") end
+        UIManager:show(QRScreen:new{})
+    end)
+    if not ok then
+        -- Fall back to KOReader's own QR pop-up
+        logger.warn("QoL: own QR screen failed, using KOReader's:", err)
+        local QRMessage = require("ui/widget/qrmessage")
+        UIManager:show(QRMessage:new{ title = title, text = text, dismiss_callback = back })
+    end
+end
+
+---------------------------------------------------------------------------
+-- Transfer log: the last 30 books added or removed over Wi-Fi drop
+---------------------------------------------------------------------------
+
+local LOG_MAX = 30
+
+local function logWhen(t)
+    if os.date("%Y-%m-%d", t) == os.date("%Y-%m-%d") then return os.date("%H:%M", t) end
+    return os.date("%d %b %H:%M", t):gsub("^0", "")
+end
+
+local function formatSize(n)
+    if not n then return "" end
+    if n >= 1024 * 1024 then return string.format("%.1f MB", n / (1024 * 1024)) end
+    if n >= 1024 then return string.format("%d KB", math.floor(n / 1024 + 0.5)) end
+    return string.format("%d B", n)
+end
+
+function QoL.recordTransfer(event, path, info, root)
+    local s = settings()
+    local log = s.drop_log or {}
+    local folder = ""
+    if root and path:sub(1, #root + 1) == root .. "/" then
+        folder = path:sub(#root + 2):match("^(.*)/[^/]+$") or ""
+    end
+    table.insert(log, 1, {
+        t = os.time(),
+        event = event,
+        name = path:match("([^/]+)$") or path,
+        folder = folder,
+        path = path,
+        size = info and info.size or nil,
+    })
+    while #log > LOG_MAX do table.remove(log) end
+    s.drop_log = log
+    saveSettings(s)
+end
+
+-- For the web page: newest first, with the device's own time text.
+function QoL.transferLogForPage()
+    local out = {}
+    for _k, e in ipairs(settings().drop_log or {}) do
+        out[#out + 1] = { event = e.event, name = e.name, folder = e.folder, size = e.size, when = logWhen(e.t) }
+    end
+    return out
+end
+
+function QoL:showTransferLog()
+    local Menu = require("ui/widget/menu")
+    local log = settings().drop_log or {}
+    local items = {}
+    for _k, e in ipairs(log) do
+        local exists = e.event == "added" and e.path and lfs.attributes(e.path, "mode") == "file"
+        items[#items + 1] = {
+            text = (e.event == "added" and "+ " or "− ") .. e.name .. (e.size and ("  · " .. formatSize(e.size)) or ""),
+            mandatory = logWhen(e.t),
+            entry = e,
+            exists = exists,
+        }
+    end
+    if #items == 0 then
+        items[1] = { text = _("Nothing sent or removed over Wi-Fi yet."), select_enabled = false, dim = true }
+    end
+    local menu
+    menu = Menu:new{
+        title = T(_("Wi-Fi drop log (last %1)"), LOG_MAX),
+        item_table = items,
+        width = Device.screen:getWidth(),
+        height = Device.screen:getHeight(),
+        covers_fullscreen = true,
+        is_borderless = true,
+        is_popout = false,
+        single_line = true,
+        onMenuChoice = function(_self, item)
+            if not item.entry then return true end
+            local e = item.entry
+            if item.exists then
+                UIManager:close(menu)
+                require("apps/filemanager/filemanagerutil").openFile(self.ui, e.path)
+            else
+                UIManager:show(InfoMessage:new{
+                    text = T(_("%1\n%2 %3\nFolder: %4\nSize: %5%6"),
+                        e.name,
+                        e.event == "added" and _("Added") or _("Removed"),
+                        os.date("%Y-%m-%d %H:%M", e.t),
+                        e.folder ~= "" and e.folder or _("(top folder)"),
+                        formatSize(e.size),
+                        e.event == "added" and ("\n\n" .. _("No longer on the device.")) or ""),
+                })
+            end
+            return true
+        end,
+    }
+    UIManager:show(menu)
+end
+
+function QoL:onDropChange(event, path, info)
+    pcall(QoL.recordTransfer, event, path, info, state.drop and state.drop.root)
+    if event == "deleted" then
+        pcall(function() require("readhistory"):fileDeleted(path) end)
+    end
+    local FileManager = require("apps/filemanager/filemanager")
+    local fm = FileManager.instance
+    if fm and fm.file_chooser then
+        pcall(function() fm.file_chooser:refreshPath() end)
+    end
+end
+
+---------------------------------------------------------------------------
+-- Speed profile
+---------------------------------------------------------------------------
+
+local SPEED_FULL_REFRESH = 8
+
+-- Plugins that run their own library view. With one of these active, the
+-- speed profile leaves the library view alone.
+local LIBRARY_PLUGINS = {
+    zenos = "ZenOS",
+    projecttitle = "Project: Title",
+}
+
+-- Name of an installed, enabled library plugin, or nil.
+function QoL.libraryPlugin()
+    local disabled = G_reader_settings:readSetting("plugins_disabled") or {}
+    local DataStorage = require("datastorage")
+    local roots = { "plugins", DataStorage:getDataDir() .. "/plugins" }
+    for id, label in pairs(LIBRARY_PLUGINS) do
+        if not disabled[id] then
+            for _k, root in ipairs(roots) do
+                if lfs.attributes(root .. "/" .. id .. ".koplugin", "mode") == "directory" then
+                    return label
+                end
+            end
+        end
+    end
+    return nil
+end
+local SPEED_DISABLE_PLUGINS = { "newsdownloader", "wallabag", "japanese", "perceptionexpander", "autoturn" }
+
+function QoL:isSpeedProfileOn()
+    return settings().speed_backup ~= nil
+end
+
+function QoL:toggleSpeedProfile()
+    local s = settings()
+    local disabled = G_reader_settings:readSetting("plugins_disabled") or {}
+    local bim = package.loaded["bookinfomanager"] -- Cover browser, if on
+    local library_plugin = QoL.libraryPlugin()
+    if library_plugin then bim = nil end -- their library, their view
+
+    if not s.speed_backup then
+        local backup = {
+            full_refresh_count = G_reader_settings:readSetting("full_refresh_count"),
+            night_full_refresh_count = G_reader_settings:readSetting("night_full_refresh_count"),
+            copt_embedded_css = G_reader_settings:readSetting("copt_embedded_css"),
+            fm_display_mode = bim and bim:getSetting("filemanager_display_mode") or false,
+            had_bim = bim ~= nil,
+            plugins_we_disabled = {},
+        }
+        UIManager:setRefreshRate(SPEED_FULL_REFRESH, SPEED_FULL_REFRESH)
+        G_reader_settings:saveSetting("copt_embedded_css", 0)
+        if bim then bim:saveSetting("filemanager_display_mode", "list_only_meta") end
+        for _k, name in ipairs(SPEED_DISABLE_PLUGINS) do
+            if not disabled[name] then
+                disabled[name] = true
+                table.insert(backup.plugins_we_disabled, name)
+            end
+        end
+        G_reader_settings:saveSetting("plugins_disabled", disabled)
+        s.speed_backup = backup
+        saveSettings(s)
+        UIManager:askForRestart(library_plugin
+            and T(_("Speed profile is on. Your library view was left as it is, since %1 manages it.\n\nRestart KOReader to apply everything?"), library_plugin)
+            or _("Speed profile is on. Restart KOReader to apply everything?"))
+    else
+        local b = s.speed_backup
+        local function restore(key, value)
+            if value == nil then G_reader_settings:delSetting(key) else G_reader_settings:saveSetting(key, value) end
+        end
+        restore("full_refresh_count", b.full_refresh_count)
+        restore("night_full_refresh_count", b.night_full_refresh_count)
+        -- Apply the old rate now; setRefreshRate() saves both values, so put
+        -- the backed-up ones back afterwards.
+        local rate, night = UIManager:getRefreshRate()
+        UIManager:setRefreshRate(rate, night)
+        restore("full_refresh_count", b.full_refresh_count)
+        restore("night_full_refresh_count", b.night_full_refresh_count)
+        restore("copt_embedded_css", b.copt_embedded_css)
+        if bim and b.had_bim then
+            bim:saveSetting("filemanager_display_mode", b.fm_display_mode or nil)
+        end
+        for _k, name in ipairs(b.plugins_we_disabled or {}) do
+            disabled[name] = nil
+        end
+        G_reader_settings:saveSetting("plugins_disabled", disabled)
+        s.speed_backup = nil
+        saveSettings(s)
+        UIManager:askForRestart(_("Speed profile is off and your previous settings are back. Restart KOReader to apply everything?"))
+    end
+end
+
+---------------------------------------------------------------------------
+-- USB: offer to exit KOReader so the Kindle can become a USB drive
+---------------------------------------------------------------------------
+
+-- "computer", "charger" or nil (unknown), from the USB controller's state.
+local function usbPeer()
+    return require("usbdetect").peer(settings().usb_rule)
+end
+
+-- Never draw anything while the device is asleep or on its sleep screen:
+-- Kindles send charging events during sleep too (e.g. when a full battery
+-- pauses and resumes charging), and a dialog would wake the screen.
+local function sleeping()
+    return state.asleep or Device.screen_saver_mode or Device.screen_saver_lock
+end
+
+function QoL:onCharging()
+    if not Device:isKindle() or not settings().usb_prompt then return end
+    if sleeping() or state.usb_asked or state.teaching then return end
+    UIManager:scheduleIn(2, function()
+        if state.usb_dialog or state.usb_asked or state.teaching or sleeping() then return end
+        if usbPeer() == "charger" then return end
+        state.usb_asked = true -- once per plug-in
+        state.usb_dialog = ConfirmBox:new{
+            text = _("Plugged into a computer?\n\nExit KOReader to use the Kindle as a USB drive. Your place in the book is saved."),
+            ok_text = _("Exit for USB"),
+            cancel_text = _("Keep reading"),
+            ok_callback = function()
+                state.usb_dialog = nil
+                self.stopDrop()
+                self.ui:handleEvent(Event:new("Exit"))
+            end,
+            cancel_callback = function() state.usb_dialog = nil end,
+        }
+        UIManager:show(state.usb_dialog)
+    end)
+end
+
+-- Two steps: snapshot on a wall charger, then on a computer; remember the
+-- difference. A report is saved to koreader/qol-usb-test.txt either way.
+function QoL:teachUSB()
+    local USB = require("usbdetect")
+    local DataStorage = require("datastorage")
+    state.teaching = true
+    local charger_snap
+    local function finish(rule, computer_snap)
+        state.teaching = false
+        local report_path = DataStorage:getDataDir() .. "/qol-usb-test.txt"
+        pcall(function()
+            local f = io.open(report_path, "w")
+            if f then f:write(USB.report(charger_snap, computer_snap, rule)); f:close() end
+        end)
+        if rule then
+            local s = settings()
+            s.usb_rule = rule
+            s.usb_asked = nil
+            saveSettings(s)
+            state.usb_asked = true -- don't ask about this plug-in
+        end
+        UIManager:show(InfoMessage:new{
+            text = rule and _("Learned it. From now on QoL can tell a wall charger from a computer.")
+                or T(_("Couldn't find a difference between the wall charger and the computer on this device, so QoL will keep asking.\n\nThe readings were saved to %1. Share that file with the developer to add support."), report_path),
+        })
+    end
+    UIManager:show(ConfirmBox:new{
+        text = _("USB detection, step 1 of 2\n\nPlug the Kindle into a WALL CHARGER now. Wait about 5 seconds, then tap Next."),
+        ok_text = _("Next"),
+        cancel_callback = function() state.teaching = false end,
+        ok_callback = function()
+            charger_snap = USB.snapshot()
+            UIManager:show(ConfirmBox:new{
+                text = _("Step 2 of 2\n\nNow plug it into a COMPUTER. Wait about 5 seconds, then tap Next."),
+                ok_text = _("Next"),
+                cancel_callback = function() state.teaching = false end,
+                ok_callback = function()
+                    local computer_snap = USB.snapshot()
+                    finish(USB.learn(charger_snap, computer_snap), computer_snap)
+                end,
+            })
+        end,
+    })
+end
+
+function QoL:onNotCharging()
+    -- Only a real unplug resets "asked": a full battery also reports
+    -- NotCharging while still plugged in, so check the cable when possible.
+    local still_plugged = false
+    pcall(function() still_plugged = Device:getPowerDevice():isCharged() end)
+    if not still_plugged then state.usb_asked = false end
+    if state.usb_dialog then
+        UIManager:close(state.usb_dialog)
+        state.usb_dialog = nil
+    end
+end
+
+return QoL

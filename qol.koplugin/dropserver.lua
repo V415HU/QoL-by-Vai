@@ -1,0 +1,593 @@
+--[[
+QoL drop server: a tiny PIN-protected HTTP server for adding and removing
+books over Wi-Fi.
+
+It only depends on LuaSocket and LuaFileSystem (both bundled with KOReader),
+so it can be tested outside KOReader. KOReader polls it through
+UIManager:insertZMQ(), which calls :waitEvent() every ~50 ms.
+
+Routes
+  GET    /                  the web page
+  POST   /api/login         body "pin=1234"; sets the session cookie
+  GET    /api/status        free space, device name
+  GET    /api/books         list of books under the root folder
+  GET    /api/log           recent uploads and deletes
+  PUT    /api/books?name=&folder=   raw file body; saved atomically
+  DELETE /api/books?path=&sidecar=1 delete a book (and optionally its .sdr)
+
+Every write needs the header "X-QoL: 1". Browsers can't add a custom header
+to a cross-site request without a CORS preflight, which this server never
+grants, so other web pages can't drive it.
+]]
+
+local socket = require("socket")
+
+local DropServer = {}
+DropServer.__index = DropServer
+
+local BOOK_EXTS = {
+    epub = true, pdf = true, mobi = true, azw = true, azw3 = true, fb2 = true,
+    cbz = true, cbr = true, cbt = true, djvu = true, djv = true, txt = true,
+    md = true, rtf = true, html = true, htm = true, docx = true, doc = true,
+    xps = true, chm = true, prc = true, pdb = true, zip = true,
+}
+
+local MAX_UPLOAD = 1024 * 1024 * 1024 -- 1 GiB
+local SPACE_MARGIN = 5 * 1024 * 1024  -- keep 5 MiB free
+local MAX_HEADER_LINES = 100
+local MAX_FAILED_LOGINS = 5
+local LOCKOUT_SECONDS = 60
+local MAX_LIST = 3000
+local MAX_DEPTH = 5
+
+local STATUS_TEXT = {
+    [200] = "OK", [201] = "Created", [204] = "No Content",
+    [400] = "Bad Request", [401] = "Unauthorized", [403] = "Forbidden",
+    [404] = "Not Found", [405] = "Method Not Allowed", [409] = "Conflict",
+    [411] = "Length Required", [413] = "Payload Too Large",
+    [415] = "Unsupported Media Type", [429] = "Too Many Requests",
+    [500] = "Internal Server Error", [507] = "Insufficient Storage",
+}
+
+---------------------------------------------------------------------------
+-- Small helpers
+---------------------------------------------------------------------------
+
+local function randomBytes(n)
+    local f = io.open("/dev/urandom", "rb")
+    if f then
+        local bytes = f:read(n)
+        f:close()
+        if bytes and #bytes == n then return bytes end
+    end
+    -- Fallback (Android without /dev/urandom access, very unlikely)
+    math.randomseed(os.time() + math.floor(socket.gettime() * 1000) % 100000)
+    local t = {}
+    for i = 1, n do t[i] = string.char(math.random(0, 255)) end
+    return table.concat(t)
+end
+
+local function randomHex(n_bytes)
+    return (randomBytes(n_bytes):gsub(".", function(c) return string.format("%02x", c:byte()) end))
+end
+
+local function randomPin()
+    local b = randomBytes(4)
+    local v = 0
+    for i = 1, 4 do v = v * 256 + b:byte(i) end
+    return string.format("%04d", v % 10000)
+end
+
+-- Constant-time-ish string comparison
+local function same(a, b)
+    if type(a) ~= "string" or type(b) ~= "string" or #a ~= #b then return false end
+    local diff = 0
+    for i = 1, #a do
+        if a:byte(i) ~= b:byte(i) then diff = diff + 1 end
+    end
+    return diff == 0
+end
+
+local function urlDecode(s)
+    s = s:gsub("+", " ")
+    return (s:gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end))
+end
+
+local function parseQuery(q)
+    local t = {}
+    if not q then return t end
+    for pair in q:gmatch("[^&]+") do
+        local k, v = pair:match("^([^=]*)=?(.*)$")
+        if k and k ~= "" then t[urlDecode(k)] = urlDecode(v or "") end
+    end
+    return t
+end
+
+local function jsonEscape(s)
+    return (s:gsub('[%c"\\]', function(c)
+        if c == '"' then return '\\"'
+        elseif c == "\\" then return "\\\\"
+        elseif c == "\n" then return "\\n"
+        elseif c == "\r" then return "\\r"
+        elseif c == "\t" then return "\\t"
+        else return string.format("\\u%04x", c:byte()) end
+    end))
+end
+
+local function isArray(t)
+    local n = 0
+    for _ in pairs(t) do n = n + 1 end
+    for i = 1, n do if t[i] == nil then return false end end
+    return true
+end
+
+local function toJson(v)
+    local tv = type(v)
+    if tv == "nil" then return "null"
+    elseif tv == "boolean" then return v and "true" or "false"
+    elseif tv == "number" then
+        if v ~= v or v == math.huge or v == -math.huge then return "null" end
+        if v == math.floor(v) then return string.format("%d", v) end
+        return tostring(v)
+    elseif tv == "string" then return '"' .. jsonEscape(v) .. '"'
+    elseif tv == "table" then
+        local parts = {}
+        if next(v) == nil then return "[]" end
+        if isArray(v) then
+            for i = 1, #v do parts[i] = toJson(v[i]) end
+            return "[" .. table.concat(parts, ",") .. "]"
+        end
+        local keys = {}
+        for k in pairs(v) do keys[#keys + 1] = tostring(k) end
+        table.sort(keys)
+        for _, k in ipairs(keys) do
+            parts[#parts + 1] = '"' .. jsonEscape(k) .. '":' .. toJson(v[k])
+        end
+        return "{" .. table.concat(parts, ",") .. "}"
+    end
+    return "null"
+end
+
+local function extOf(name)
+    local ext = name:match("%.([%w]+)$")
+    return ext and ext:lower() or nil
+end
+
+-- A file name we are willing to create: no path parts, no control
+-- characters, no leading dot, a known book extension.
+local function cleanFileName(name)
+    if type(name) ~= "string" then return nil end
+    name = name:gsub("^.*[/\\]", "")        -- basename only
+    name = name:gsub("[%c]", "")
+    name = name:gsub('[<>:"|%?%*]', "_")   -- FAT-unsafe characters
+    name = name:gsub("^[%.%s]+", "")        -- no hidden files / leading spaces
+    name = name:gsub("[%.%s]+$", "")        -- no trailing dots / spaces
+    if name == "" or #name > 200 then return nil end
+    if not BOOK_EXTS[extOf(name) or ""] then return nil end
+    return name
+end
+
+-- A relative path inside the root: no "..", no absolute paths, no hidden
+-- or .sdr components.
+local function cleanRelPath(rel, allow_empty)
+    if rel == nil or rel == "" then return allow_empty and "" or nil end
+    if type(rel) ~= "string" or #rel > 1000 then return nil end
+    rel = rel:gsub("\\", "/"):gsub("/+", "/"):gsub("^/", ""):gsub("/$", "")
+    if rel == "" then return allow_empty and "" or nil end
+    for part in rel:gmatch("[^/]+") do
+        if part == "." or part == ".." or part:sub(1, 1) == "." then return nil end
+        if part:match("%.sdr$") or part:match("[%c]") then return nil end
+    end
+    return rel
+end
+
+---------------------------------------------------------------------------
+-- Server
+---------------------------------------------------------------------------
+
+--[[ opts:
+  root       absolute folder that holds the books (required)
+  lfs        LuaFileSystem module (required)
+  port       TCP port (default 8080)
+  page       HTML of the web page (string)
+  device     name shown on the page
+  diskFree   function(path) -> available bytes or nil
+  onChange   function(event, path, info) called after an upload or delete;
+             info = { size = bytes }
+  getLog     function() -> list of recent transfers, shown on the page
+  icon       SVG text served as /favicon.svg
+  log        function(...) for debug output
+]]
+function DropServer.new(opts)
+    assert(opts and opts.root and opts.lfs, "DropServer.new needs root and lfs")
+    local self = setmetatable({}, DropServer)
+    self.root = opts.root:gsub("/+$", "")
+    self.lfs = opts.lfs
+    self.port = opts.port or 8080
+    self.page = opts.page or "<!doctype html><title>QoL by Vai</title>"
+    self.device = opts.device or "KOReader"
+    self.diskFree = opts.diskFree
+    self.onChange = opts.onChange
+    self.getLog = opts.getLog
+    self.icon = opts.icon
+    self.log = opts.log or function() end
+    self.pin = opts.pin or randomPin()
+    self.sessions = {}
+    self.failed = 0
+    self.locked_until = 0
+    self.last_activity = socket.gettime()
+    return self
+end
+
+function DropServer:start()
+    local server, err = socket.bind("*", self.port)
+    if not server then
+        return false, err or "bind failed"
+    end
+    server:settimeout(0)
+    self.server = server
+    self.last_activity = socket.gettime()
+    return true
+end
+
+function DropServer:stop()
+    if self.server then
+        self.server:close()
+        self.server = nil
+    end
+    self.sessions = {}
+end
+
+function DropServer:isRunning()
+    return self.server ~= nil
+end
+
+function DropServer:idleSeconds()
+    return socket.gettime() - self.last_activity
+end
+
+-- Called by UIManager's event loop. Handles at most one connection per
+-- call and never returns an input event.
+function DropServer:waitEvent()
+    if not self.server then return nil end
+    local client = self.server:accept()
+    if client then
+        local ok, err = pcall(self.handleClient, self, client)
+        if not ok then
+            self.log("QoL: request failed:", err)
+            pcall(self.send, self, client, 500, "text/plain", "Internal error")
+        end
+        pcall(client.close, client)
+    end
+    return nil
+end
+
+function DropServer:send(client, status, ctype, body, extra)
+    body = body or ""
+    local lines = {
+        string.format("HTTP/1.1 %d %s", status, STATUS_TEXT[status] or "Status"),
+        "Content-Type: " .. (ctype or "text/plain; charset=utf-8"),
+        "Content-Length: " .. #body,
+        "Connection: close",
+        "Cache-Control: no-store",
+        "X-Content-Type-Options: nosniff",
+        "Referrer-Policy: no-referrer",
+    }
+    for _, h in ipairs(extra or {}) do lines[#lines + 1] = h end
+    client:settimeout(10)
+    client:send(table.concat(lines, "\r\n") .. "\r\n\r\n" .. body)
+end
+
+function DropServer:sendJson(client, status, value, extra)
+    self:send(client, status, "application/json; charset=utf-8", toJson(value), extra)
+end
+
+function DropServer:readRequest(client)
+    client:settimeout(3)
+    local line = client:receive("*l")
+    if not line then return nil end
+    local method, target = line:match("^(%u+)%s+(%S+)%s+HTTP/%d%.%d$")
+    if not method then return nil end
+    local headers = {}
+    for _ = 1, MAX_HEADER_LINES do
+        local h = client:receive("*l")
+        if not h then return nil end
+        if h == "" then
+            local path, query = target:match("^([^?]*)%??(.*)$")
+            return {
+                method = method,
+                path = path,
+                query = parseQuery(query),
+                headers = headers,
+            }
+        end
+        local k, v = h:match("^([^:]+):%s*(.-)%s*$")
+        if k then headers[k:lower()] = v end
+    end
+    return nil -- too many header lines
+end
+
+function DropServer:cookie(req, name)
+    local c = req.headers["cookie"]
+    if not c then return nil end
+    for pair in c:gmatch("[^;]+") do
+        local k, v = pair:match("^%s*([^=]+)=(.*)$")
+        if k == name then return v end
+    end
+    return nil
+end
+
+function DropServer:signedIn(req)
+    local token = self:cookie(req, "qol_session")
+    if not token then return false end
+    for _, s in ipairs(self.sessions) do
+        if same(s, token) then return true end
+    end
+    return false
+end
+
+function DropServer:readSmallBody(client, req, limit)
+    local len = tonumber(req.headers["content-length"] or "0") or 0
+    if len <= 0 then return "" end
+    if len > limit then return nil end
+    client:settimeout(5)
+    local data, _, partial = client:receive(len)
+    return data or partial
+end
+
+function DropServer:handleClient(client)
+    local req = self:readRequest(client)
+    if not req then
+        return self:send(client, 400, "text/plain", "Bad request")
+    end
+    self.last_activity = socket.gettime()
+    local m, p = req.method, req.path
+
+    if m == "GET" and (p == "/" or p == "/index.html") then
+        return self:send(client, 200, "text/html; charset=utf-8", self.page,
+            { "Content-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'" })
+    end
+    if m == "GET" and p == "/favicon.svg" and self.icon then
+        return self:send(client, 200, "image/svg+xml", self.icon)
+    end
+    if m == "GET" and (p == "/favicon.ico" or p == "/favicon.svg") then
+        return self:send(client, 204, "text/plain", "")
+    end
+    if p:sub(1, 5) ~= "/api/" then
+        return self:send(client, 404, "text/plain", "Not found")
+    end
+
+    local is_write = (m == "POST" or m == "PUT" or m == "DELETE")
+    if is_write and req.headers["x-qol"] ~= "1" then
+        return self:sendJson(client, 403, { error = "Missing X-QoL header" })
+    end
+
+    if m == "POST" and p == "/api/login" then
+        return self:login(client, req)
+    end
+    if not self:signedIn(req) then
+        return self:sendJson(client, 401, { error = "signin" })
+    end
+
+    if m == "GET" and p == "/api/status" then
+        return self:sendJson(client, 200, {
+            device = self.device,
+            free = self.diskFree and self.diskFree(self.root) or nil,
+        })
+    elseif m == "GET" and p == "/api/log" then
+        local ok, log = pcall(function() return self.getLog and self.getLog() or {} end)
+        return self:sendJson(client, 200, { log = ok and log or {} })
+    elseif m == "GET" and p == "/api/books" then
+        return self:sendJson(client, 200, { books = self:listBooks() })
+    elseif m == "PUT" and p == "/api/books" then
+        return self:upload(client, req)
+    elseif m == "DELETE" and p == "/api/books" then
+        return self:delete(client, req)
+    end
+    return self:sendJson(client, 404, { error = "Unknown API route" })
+end
+
+function DropServer:login(client, req)
+    local now = socket.gettime()
+    if now < self.locked_until then
+        return self:sendJson(client, 429, {
+            error = "Too many wrong PINs. Wait a minute.",
+            retry = math.ceil(self.locked_until - now),
+        })
+    end
+    local body = self:readSmallBody(client, req, 1024) or ""
+    local pin = parseQuery(body).pin or body:match('"pin"%s*:%s*"(%d+)"')
+    pin = pin and pin:gsub("%s", "") or ""
+    if same(pin, self.pin) then
+        self.failed = 0
+        local token = randomHex(32)
+        table.insert(self.sessions, token)
+        while #self.sessions > 8 do table.remove(self.sessions, 1) end
+        return self:sendJson(client, 200, { ok = true }, {
+            "Set-Cookie: qol_session=" .. token .. "; Path=/; HttpOnly; SameSite=Strict",
+        })
+    end
+    self.failed = self.failed + 1
+    if self.failed >= MAX_FAILED_LOGINS then
+        self.failed = 0
+        self.locked_until = now + LOCKOUT_SECONDS
+    end
+    return self:sendJson(client, 401, { error = "Wrong PIN" })
+end
+
+function DropServer:listBooks()
+    local lfs, root = self.lfs, self.root
+    local books = {}
+    local function walk(dir, rel, depth)
+        if depth > MAX_DEPTH or #books >= MAX_LIST then return end
+        local ok, iter, state = pcall(lfs.dir, dir)
+        if not ok then return end
+        local names = {}
+        for name in iter, state do
+            if name ~= "." and name ~= ".." and name:sub(1, 1) ~= "." then
+                names[#names + 1] = name
+            end
+        end
+        table.sort(names, function(a, b) return a:lower() < b:lower() end)
+        for _, name in ipairs(names) do
+            local full = dir .. "/" .. name
+            local r = rel == "" and name or (rel .. "/" .. name)
+            local attr = lfs.attributes(full)
+            if attr and attr.mode == "directory" then
+                if not name:match("%.sdr$") then walk(full, r, depth + 1) end
+            elseif attr and attr.mode == "file" and BOOK_EXTS[extOf(name) or ""] then
+                books[#books + 1] = { path = r, size = attr.size, modified = attr.modification }
+                if #books >= MAX_LIST then return end
+            end
+        end
+    end
+    walk(root, "", 1)
+    return books
+end
+
+function DropServer:ensureFolder(rel)
+    if rel == "" then return self.root end
+    local path = self.root
+    for part in rel:gmatch("[^/]+") do
+        path = path .. "/" .. part
+        local attr = self.lfs.attributes(path)
+        if not attr then
+            local ok, err = self.lfs.mkdir(path)
+            if not ok then return nil, err end
+        elseif attr.mode ~= "directory" then
+            return nil, "not a folder"
+        end
+    end
+    return path
+end
+
+function DropServer:uniquePath(dir, name)
+    local candidate = dir .. "/" .. name
+    if not self.lfs.attributes(candidate) then return candidate, name end
+    local stem, ext = name:match("^(.*)(%.[^.]+)$")
+    for i = 2, 999 do
+        local n = string.format("%s (%d)%s", stem, i, ext)
+        candidate = dir .. "/" .. n
+        if not self.lfs.attributes(candidate) then return candidate, n end
+    end
+    return nil
+end
+
+function DropServer:upload(client, req)
+    local name = cleanFileName(req.query.name)
+    if not name then
+        return self:sendJson(client, 415, { error = "Not a supported book file name" })
+    end
+    local folder = cleanRelPath(req.query.folder, true)
+    if not folder then
+        return self:sendJson(client, 400, { error = "Bad folder" })
+    end
+    local len = tonumber(req.headers["content-length"] or "")
+    if not len then
+        return self:sendJson(client, 411, { error = "Content-Length required" })
+    end
+    if len > MAX_UPLOAD then
+        return self:sendJson(client, 413, { error = "File too large" })
+    end
+    if self.diskFree then
+        local free = self.diskFree(self.root)
+        if free and free < len + SPACE_MARGIN then
+            return self:sendJson(client, 507, { error = "Not enough space on the device" })
+        end
+    end
+    local dir, derr = self:ensureFolder(folder)
+    if not dir then
+        return self:sendJson(client, 500, { error = "Could not create folder: " .. tostring(derr) })
+    end
+    local dest, final_name = self:uniquePath(dir, name)
+    if not dest then
+        return self:sendJson(client, 409, { error = "Too many files with that name" })
+    end
+    local part = dir .. "/." .. final_name .. ".part"
+    local f, ferr = io.open(part, "wb")
+    if not f then
+        return self:sendJson(client, 500, { error = "Could not write: " .. tostring(ferr) })
+    end
+
+    -- Stream the body to disk. The UI is blocked meanwhile, which is fine:
+    -- the user is at their computer.
+    client:settimeout(20)
+    local remaining = len
+    local ok = true
+    while remaining > 0 do
+        local want = math.min(65536, remaining)
+        local data, err, partial = client:receive(want)
+        local chunk = data or partial
+        if chunk and #chunk > 0 then
+            f:write(chunk)
+            remaining = remaining - #chunk
+        end
+        if not data and (err ~= "timeout" or not chunk or #chunk == 0) then
+            ok = false
+            break
+        end
+    end
+    f:close()
+    if not ok or remaining ~= 0 then
+        os.remove(part)
+        return self:sendJson(client, 400, { error = "Upload interrupted" })
+    end
+    local renamed, rerr = os.rename(part, dest)
+    if not renamed then
+        os.remove(part)
+        return self:sendJson(client, 500, { error = "Could not save: " .. tostring(rerr) })
+    end
+    local rel = (folder == "" and "" or folder .. "/") .. final_name
+    self.log("QoL: received", rel, len)
+    if self.onChange then pcall(self.onChange, "added", dest, { size = len }) end
+    return self:sendJson(client, 201, { saved = rel, size = len })
+end
+
+function DropServer:removeTree(path, depth)
+    depth = depth or 0
+    if depth > 4 then return end
+    local attr = self.lfs.attributes(path)
+    if not attr then return end
+    if attr.mode == "directory" then
+        for name in self.lfs.dir(path) do
+            if name ~= "." and name ~= ".." then
+                self:removeTree(path .. "/" .. name, depth + 1)
+            end
+        end
+        self.lfs.rmdir(path)
+    else
+        os.remove(path)
+    end
+end
+
+function DropServer:delete(client, req)
+    local rel = cleanRelPath(req.query.path, false)
+    if not rel or not BOOK_EXTS[extOf(rel) or ""] then
+        return self:sendJson(client, 400, { error = "Bad path" })
+    end
+    local full = self.root .. "/" .. rel
+    local attr = self.lfs.attributes(full)
+    if not attr or attr.mode ~= "file" then
+        return self:sendJson(client, 404, { error = "No such book" })
+    end
+    local size = attr.size
+    local ok, err = os.remove(full)
+    if not ok then
+        return self:sendJson(client, 500, { error = "Could not delete: " .. tostring(err) })
+    end
+    if req.query.sidecar == "1" then
+        -- KOReader keeps progress and highlights in "<book without ext>.sdr"
+        local sdr = full:gsub("%.[^./]+$", "") .. ".sdr"
+        self:removeTree(sdr)
+    end
+    self.log("QoL: deleted", rel)
+    if self.onChange then pcall(self.onChange, "deleted", full, { size = size }) end
+    return self:sendJson(client, 200, { deleted = rel })
+end
+
+-- Exposed for tests
+DropServer._cleanFileName = cleanFileName
+DropServer._cleanRelPath = cleanRelPath
+DropServer._toJson = toJson
+
+return DropServer
