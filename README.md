@@ -5,6 +5,21 @@
 Quality-of-life extras for KOReader that leave the interface alone, so they
 work next to **SimpleUI**, **ZenOS** or **Project: Title**.
 
+<table>
+  <tr>
+    <td align="center"><img src="QoL_WD.png" alt="Wi-Fi drop window with address, PIN and QR code button" width="260"></td>
+    <td align="center"><img src="QoL_USB.png" alt="USB prompt over the SimpleUI home screen" width="260"></td>
+    <td align="center"><img src="QoL_QS.png" alt="The QoL tab in KOReader's top menu" width="260"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Wi-Fi drop: send books from your phone</sub></td>
+    <td align="center"><sub>USB prompt, next to SimpleUI</sub></td>
+    <td align="center"><sub>Everything in one QoL tab</sub></td>
+  </tr>
+</table>
+
+<sub>All screenshots taken from a phone with QoL's own screenshot button.</sub>
+
 ## Features
 
 Everything lives in its own **QoL tab** in KOReader's top menu bar (the heart icon), in the file browser and while reading. Turn on *Also show these in KOReader's own menus* in that tab to also list them in Settings and Tools, at the places shown below.
