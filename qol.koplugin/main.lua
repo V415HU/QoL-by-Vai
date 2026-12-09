@@ -177,11 +177,12 @@ end
 -- The QoL tab in KOReader's top menu bar. Added to both menu layouts (file
 -- browser and reader) once, when this file loads, before any menu is built.
 local TAB_ID = "qol"
-local VERSION = "1.0"
+local VERSION = "1.1"
 local TAB_ORDER = {
     "qol_tab_header",
     "----------------------------",
     "qol_tab_drop",
+    "qol_tab_shots",
     "----------------------------",
     "qol_tab_lockdown",
     "qol_tab_incognito",
@@ -307,6 +308,14 @@ function QoL:menuDefinitions()
                 callback = function(touchmenu_instance) self:choosePort(touchmenu_instance) end,
             },
         },
+    }
+    defs.shots = {
+        text_func = function()
+            local n = #QoL.screenshots()
+            return n > 0 and withStatus(_("Screenshots"), tostring(n)) or _("Screenshots")
+        end,
+        help_text = _("Screenshots taken with KOReader's screenshot gesture (two-finger diagonal swipe) or from the Wi-Fi drop page. Tap one to view it, hold to delete. They can also be downloaded from the Wi-Fi drop page."),
+        callback = function() self:showScreenshots() end,
     }
     defs.usb = {
         text_func = function()
@@ -684,6 +693,8 @@ function QoL:startDrop()
             local svg = f:read("*a"); f:close()
             return svg
         end)(),
+        shotSources = function() return QoL.shotSources() end,
+        takeShot = function(delay) return QoL.takeShot(delay) end,
         log = function(...) logger.dbg(...) end,
     }
     kindleFirewall("A", s.port)
@@ -1034,6 +1045,156 @@ function QoL:toggleSpeedProfile()
         saveSettings(s)
         UIManager:askForRestart(_("Speed profile is off and your previous settings are back. Restart KOReader to apply everything?"))
     end
+end
+
+---------------------------------------------------------------------------
+-- Screenshots
+---------------------------------------------------------------------------
+
+local SHOT_EXT = { png = true, jpg = true, jpeg = true, bmp = true }
+
+-- The same folder KOReader's own screenshot gesture saves to.
+function QoL.screenshotDir()
+    local dir = G_reader_settings:readSetting("screenshot_dir")
+    if dir and util.makePath(dir) then return (dir:gsub("/$", "")) end
+    dir = require("datastorage"):getFullDataDir() .. "/screenshots"
+    util.makePath(dir)
+    return dir
+end
+
+-- Folders the drop page lists. On a Kindle, the native screenshot (tap two
+-- opposite corners) lands in the root of the drive as screenshot_*.png.
+function QoL.shotSources()
+    local list = {
+        { key = "ko", dir = QoL.screenshotDir(), label = "KOReader" },
+    }
+    if Device:isKindle() and lfs.attributes("/mnt/us", "mode") == "directory" and list[1].dir ~= "/mnt/us" then
+        list[#list + 1] = {
+            key = "kindle", dir = "/mnt/us", label = "Kindle",
+            match = function(name) return name:lower():match("^screenshot.*%.png$") ~= nil end,
+        }
+    end
+    return list
+end
+
+-- All screenshots, newest first: { path, name, size, modified }.
+function QoL.screenshots()
+    local out = {}
+    for _k, src in ipairs(QoL.shotSources()) do
+        local ok, iter, st = pcall(lfs.dir, src.dir)
+        if ok then
+            for name in iter, st do
+                local ext = name:match("%.(%w+)$")
+                if name:sub(1, 1) ~= "." and ext and SHOT_EXT[ext:lower()] and (not src.match or src.match(name)) then
+                    local path = src.dir .. "/" .. name
+                    local attr = lfs.attributes(path)
+                    if attr and attr.mode == "file" then
+                        out[#out + 1] = { path = path, name = name, size = attr.size, modified = attr.modification }
+                    end
+                end
+            end
+        end
+    end
+    table.sort(out, function(a, b) return (a.modified or 0) > (b.modified or 0) end)
+    return out
+end
+
+-- Named like KOReader's own: Screenshot[_<book>_p<page>]_<date>_<time>.png
+local function shotFileName()
+    local prefix = "Screenshot"
+    local ok, ReaderUI = pcall(require, "apps/reader/readerui")
+    local reader = ok and ReaderUI.instance
+    if reader and reader.document and reader.document.file then
+        local page = "?"
+        pcall(function() page = tostring(reader:getCurrentPage()) end)
+        local book = reader.document.file:match("([^/]+)$") or "book"
+        prefix = prefix .. "_" .. book .. "_p" .. page
+    end
+    return os.date(prefix .. "_%Y-%m-%d_%H%M%S.png")
+end
+
+local function captureNow()
+    local name = shotFileName()
+    local path = QoL.screenshotDir() .. "/" .. name
+    if lfs.attributes(path) then -- two in the same second
+        name = name:gsub("%.png$", "_" .. tostring(math.random(100, 999)) .. ".png")
+        path = QoL.screenshotDir() .. "/" .. name
+    end
+    local ok, err = Device.screen:shot(path)
+    if not ok then return nil, err end
+    return name
+end
+
+-- Called by the drop page. Draws nothing on the reader, so the capture
+-- shows exactly what was on screen.
+function QoL.takeShot(delay)
+    if state.asleep or Device.screen_saver_mode or Device.screen_saver_lock then
+        return nil, _("The reader is on its sleep screen.")
+    end
+    delay = delay or 0
+    if delay <= 0 then
+        local name, err = captureNow()
+        if not name then return nil, err or _("Screenshot failed") end
+        return { name = name }
+    end
+    if state.shot_pending then UIManager:unschedule(state.shot_pending) end
+    state.shot_pending = function()
+        state.shot_pending = nil
+        if state.asleep or Device.screen_saver_mode then return end
+        local name, err = captureNow()
+        if not name then logger.warn("QoL: screenshot failed:", err) end
+    end
+    UIManager:scheduleIn(delay, state.shot_pending)
+    return { pending = true, delay = delay }
+end
+
+function QoL:showScreenshots()
+    local Menu = require("ui/widget/menu")
+    local Screen = Device.screen
+    local menu
+    local function items()
+        local t = {}
+        for _k, shot in ipairs(QoL.screenshots()) do
+            t[#t + 1] = {
+                text = shot.name:gsub("^Screenshot_", ""):gsub("%.png$", ""),
+                mandatory = formatSize(shot.size),
+                path = shot.path,
+            }
+        end
+        if #t == 0 then
+            t[1] = { text = _("No screenshots yet. Swipe diagonally with two fingers, or use the Wi-Fi drop page."), dim = true }
+        end
+        return t
+    end
+    menu = Menu:new{
+        title = _("Screenshots"),
+        subtitle = QoL.screenshotDir(),
+        item_table = items(),
+        width = Screen:getWidth(),
+        height = Screen:getHeight(),
+        is_borderless = true,
+        is_popout = false,
+        covers_fullscreen = true,
+        onMenuSelect = function(_menu, item)
+            if not item.path then return end
+            UIManager:show(require("ui/widget/imageviewer"):new{
+                file = item.path, modal = true, with_title_bar = false, buttons_visible = true,
+            })
+        end,
+        onMenuHold = function(_menu, item)
+            if not item.path then return end
+            UIManager:show(ConfirmBox:new{
+                text = T(_("Delete this screenshot?\n\n%1"), item.path:match("([^/]+)$")),
+                ok_text = _("Delete"),
+                ok_callback = function()
+                    os.remove(item.path)
+                    menu:switchItemTable(nil, items())
+                end,
+            })
+            return true
+        end,
+    }
+    UIManager:show(menu)
 end
 
 ---------------------------------------------------------------------------

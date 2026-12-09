@@ -47,6 +47,15 @@ return [==[<!doctype html>
   .tag { display: inline-block; min-width: 1.2em; font-weight: 700; }
   .tag.added { color: var(--accent); }
   .tag.deleted { color: var(--bad); }
+  select { font: inherit; padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); }
+  #shots { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 14px; margin-top: 12px; }
+  .shot { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .shot a.thumb { display: block; aspect-ratio: 3 / 4; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--bg); }
+  .shot img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .shot .acts { display: flex; gap: 4px; align-items: center; }
+  .shot .acts a { color: var(--accent); font-size: 14px; text-decoration: none; padding: 6px 10px 6px 0; }
+  .shot .acts button.danger { margin-left: auto; font-size: 14px; }
+  #shotMsg { min-height: 1.4em; margin: 10px 0 0; }
   label.check { color: var(--muted); font-size: 14px; display: flex; gap: 6px; align-items: center; }
 </style>
 </head>
@@ -116,6 +125,24 @@ fill="currentColor" stroke="none">
     </section>
 
     <section class="card">
+      <div class="row">
+        <strong class="grow">Screenshots</strong>
+        <span class="meta" id="shotCount"></span>
+      </div>
+      <div class="row" style="margin-top:10px" id="shootRow">
+        <button id="shoot" type="button">Take screenshot</button>
+        <select id="delay" aria-label="When">
+          <option value="0">now</option>
+          <option value="3">in 3 s</option>
+          <option value="5">in 5 s</option>
+          <option value="10">in 10 s</option>
+        </select>
+      </div>
+      <p class="meta" id="shotMsg">Captures whatever is on the reader's screen. Close the Wi-Fi drop window first, or pick a delay.</p>
+      <div id="shots"></div>
+    </section>
+
+    <section class="card">
       <div class="row" style="margin-bottom:6px"><strong class="grow">Recent activity</strong><span class="meta">last 30</span></div>
       <ul id="log"></ul>
       <p class="meta" id="logEmpty"></p>
@@ -169,6 +196,7 @@ async function refresh() {
     books = (await api("/api/books")).books;
     render();
     renderLog((await api("/api/log")).log || []);
+    await refreshShots();
   } catch (e) { if (e.message !== "signin") console.error(e); }
 }
 function render() {
@@ -197,6 +225,57 @@ function renderLog(log) {
         el("div", { class: "meta" }, where + (e.size != null ? size(e.size) + " · " : "") + (e.event === "added" ? "added " : "removed ") + e.when))));
   }
   $("logEmpty").textContent = log.length ? "" : "Nothing sent or removed yet.";
+}
+async function refreshShots() {
+  const data = await api("/api/shots");
+  $("shootRow").classList.toggle("hidden", !data.can_take);
+  renderShots(data.shots || []);
+}
+function shotLabel(s) {
+  const d = new Date(s.modified * 1000);
+  const when = isNaN(d) ? "" : d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  return [el("div", {}, when), el("div", {}, size(s.size) + (s.source === "Kindle" ? " · from Kindle" : ""))];
+}
+function renderShots(shots) {
+  const grid = $("shots"); grid.textContent = "";
+  $("shotCount").textContent = shots.length ? shots.length + (shots.length === 1 ? " picture" : " pictures") : "";
+  for (const s of shots) {
+    const src = "/api/shot?id=" + encodeURIComponent(s.id);
+    grid.append(el("div", { class: "shot" },
+      el("a", { class: "thumb", href: src, target: "_blank", rel: "noopener", title: s.name },
+        el("img", { src: src, alt: s.name, loading: "lazy" })),
+      el("div", { class: "meta", title: s.name }, ...shotLabel(s)),
+      el("div", { class: "acts" },
+        el("a", { href: src + "&download=1", download: s.name }, "Download"),
+        el("button", { class: "danger", type: "button", onclick: () => removeShot(s) }, "Delete"))));
+  }
+  if (!shots.length) grid.append(el("p", { class: "meta", style: "grid-column: 1 / -1; margin: 0" }, "No screenshots yet."));
+}
+function shotMsg(text, bad) { $("shotMsg").textContent = text; $("shotMsg").style.color = bad ? "var(--bad)" : ""; }
+const wait = (ms) => new Promise(r => setTimeout(r, ms));
+$("shoot").addEventListener("click", async () => {
+  const delay = parseInt($("delay").value, 10) || 0;
+  $("shoot").disabled = true;
+  try {
+    const r = await api("/api/shot?delay=" + delay, { method: "POST", headers: H });
+    if (r.pending) {
+      for (let i = delay; i > 0; i--) { shotMsg("Capturing in " + i + "…"); await wait(1000); }
+      shotMsg("Capturing…"); await wait(1200);
+      await refreshShots();
+      shotMsg("Done. The newest one is first.");
+    } else {
+      await refreshShots();
+      shotMsg("Saved " + r.name);
+    }
+  } catch (e) { if (e.message !== "signin") shotMsg(e.message, true); }
+  $("shoot").disabled = false;
+});
+async function removeShot(s) {
+  if (!confirm("Delete this screenshot from the device?\n\n" + s.name)) return;
+  try {
+    await api("/api/shot?id=" + encodeURIComponent(s.id), { method: "DELETE", headers: H });
+    await refreshShots();
+  } catch (e) { if (e.message !== "signin") alert(e.message); }
 }
 async function remove(path, name) {
   const side = $("sidecar").checked;

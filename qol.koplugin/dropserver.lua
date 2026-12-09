@@ -14,6 +14,10 @@ Routes
   GET    /api/log           recent uploads and deletes
   PUT    /api/books?name=&folder=   raw file body; saved atomically
   DELETE /api/books?path=&sidecar=1 delete a book (and optionally its .sdr)
+  GET    /api/shots         list of screenshots (newest first)
+  GET    /api/shot?id=      one screenshot (&download=1 to save it)
+  POST   /api/shot?delay=N  take a screenshot now or in N seconds
+  DELETE /api/shot?id=      delete a screenshot
 
 Every write needs the header "X-QoL: 1". Browsers can't add a custom header
 to a cross-site request without a CORS preflight, which this server never
@@ -39,13 +43,17 @@ local MAX_FAILED_LOGINS = 5
 local LOCKOUT_SECONDS = 60
 local MAX_LIST = 3000
 local MAX_DEPTH = 5
+local MAX_SHOTS = 500
+local MAX_SHOT_DELAY = 30
+
+local SHOT_TYPES = { png = "image/png", jpg = "image/jpeg", jpeg = "image/jpeg", bmp = "image/bmp" }
 
 local STATUS_TEXT = {
     [200] = "OK", [201] = "Created", [204] = "No Content",
     [400] = "Bad Request", [401] = "Unauthorized", [403] = "Forbidden",
     [404] = "Not Found", [405] = "Method Not Allowed", [409] = "Conflict",
     [411] = "Length Required", [413] = "Payload Too Large",
-    [415] = "Unsupported Media Type", [429] = "Too Many Requests",
+    [415] = "Unsupported Media Type", [202] = "Accepted", [429] = "Too Many Requests",
     [500] = "Internal Server Error", [507] = "Insufficient Storage",
 }
 
@@ -167,6 +175,14 @@ local function cleanFileName(name)
     return name
 end
 
+-- A screenshot file name: a plain name inside its folder, an image type.
+local function cleanShotName(name)
+    if type(name) ~= "string" or name == "" or #name > 255 then return nil end
+    if name:find("[/\\%c]") or name:sub(1, 1) == "." then return nil end
+    if not SHOT_TYPES[extOf(name) or ""] then return nil end
+    return name
+end
+
 -- A relative path inside the root: no "..", no absolute paths, no hidden
 -- or .sdr components.
 local function cleanRelPath(rel, allow_empty)
@@ -196,6 +212,9 @@ end
              info = { size = bytes }
   getLog     function() -> list of recent transfers, shown on the page
   icon       SVG text served as /favicon.svg
+  shotSources function() -> list of { key, dir, label, match = function(name) }
+             folders that hold screenshots (match is optional)
+  takeShot   function(delay) -> info or nil, error; info = { name, pending }
   log        function(...) for debug output
 ]]
 function DropServer.new(opts)
@@ -210,6 +229,8 @@ function DropServer.new(opts)
     self.onChange = opts.onChange
     self.getLog = opts.getLog
     self.icon = opts.icon
+    self.shotSources = opts.shotSources
+    self.takeShot = opts.takeShot
     self.log = opts.log or function() end
     self.pin = opts.pin or randomPin()
     self.sessions = {}
@@ -262,20 +283,41 @@ function DropServer:waitEvent()
     return nil
 end
 
-function DropServer:send(client, status, ctype, body, extra)
-    body = body or ""
+local function headerBlock(status, ctype, length, extra, cache)
     local lines = {
         string.format("HTTP/1.1 %d %s", status, STATUS_TEXT[status] or "Status"),
         "Content-Type: " .. (ctype or "text/plain; charset=utf-8"),
-        "Content-Length: " .. #body,
+        "Content-Length: " .. length,
         "Connection: close",
-        "Cache-Control: no-store",
+        "Cache-Control: " .. (cache or "no-store"),
         "X-Content-Type-Options: nosniff",
         "Referrer-Policy: no-referrer",
     }
     for _, h in ipairs(extra or {}) do lines[#lines + 1] = h end
+    return table.concat(lines, "\r\n") .. "\r\n\r\n"
+end
+
+function DropServer:send(client, status, ctype, body, extra)
+    body = body or ""
     client:settimeout(10)
-    client:send(table.concat(lines, "\r\n") .. "\r\n\r\n" .. body)
+    client:send(headerBlock(status, ctype, #body, extra) .. body)
+end
+
+-- Streams a file in chunks so a big image never sits in memory whole.
+function DropServer:sendFile(client, path, ctype, extra, cache)
+    local f = io.open(path, "rb")
+    if not f then return self:sendJson(client, 404, { error = "Not found" }) end
+    local len = f:seek("end")
+    f:seek("set", 0)
+    client:settimeout(20)
+    client:send(headerBlock(200, ctype, len, extra, cache))
+    while true do
+        local chunk = f:read(65536)
+        if not chunk then break end
+        local ok = client:send(chunk)
+        if not ok then break end
+    end
+    f:close()
 end
 
 function DropServer:sendJson(client, status, value, extra)
@@ -383,6 +425,14 @@ function DropServer:handleClient(client)
         return self:upload(client, req)
     elseif m == "DELETE" and p == "/api/books" then
         return self:delete(client, req)
+    elseif m == "GET" and p == "/api/shots" then
+        return self:sendJson(client, 200, { shots = self:listShots(), can_take = self.takeShot ~= nil })
+    elseif m == "GET" and p == "/api/shot" then
+        return self:serveShot(client, req)
+    elseif m == "POST" and p == "/api/shot" then
+        return self:shoot(client, req)
+    elseif m == "DELETE" and p == "/api/shot" then
+        return self:deleteShot(client, req)
     end
     return self:sendJson(client, 404, { error = "Unknown API route" })
 end
@@ -585,7 +635,102 @@ function DropServer:delete(client, req)
     return self:sendJson(client, 200, { deleted = rel })
 end
 
+---------------------------------------------------------------------------
+-- Screenshots
+---------------------------------------------------------------------------
+
+function DropServer:sources()
+    if not self.shotSources then return {} end
+    local ok, list = pcall(self.shotSources)
+    return ok and type(list) == "table" and list or {}
+end
+
+function DropServer:listShots()
+    local shots = {}
+    for _, src in ipairs(self:sources()) do
+        local ok, iter, st = pcall(self.lfs.dir, src.dir)
+        if ok then
+            for name in iter, st do
+                if cleanShotName(name) and (not src.match or src.match(name)) then
+                    local attr = self.lfs.attributes(src.dir .. "/" .. name)
+                    if attr and attr.mode == "file" then
+                        shots[#shots + 1] = {
+                            id = src.key .. ":" .. name, name = name, source = src.label or src.key,
+                            size = attr.size, modified = attr.modification,
+                        }
+                    end
+                end
+            end
+        end
+    end
+    table.sort(shots, function(a, b)
+        if a.modified ~= b.modified then return (a.modified or 0) > (b.modified or 0) end
+        return a.name > b.name
+    end)
+    while #shots > MAX_SHOTS do table.remove(shots) end
+    return shots
+end
+
+-- "key:name" -> absolute path, only for a file that is really in that
+-- source's folder and passes its filter.
+function DropServer:shotPath(id)
+    if type(id) ~= "string" then return nil end
+    local key, name = id:match("^([%w_]+):(.+)$")
+    name = cleanShotName(name)
+    if not key or not name then return nil end
+    for _, src in ipairs(self:sources()) do
+        if src.key == key and (not src.match or src.match(name)) then
+            local full = src.dir .. "/" .. name
+            if self.lfs.attributes(full, "mode") == "file" then return full, name end
+            return nil
+        end
+    end
+    return nil
+end
+
+local function contentDisposition(name)
+    local ascii = name:gsub('[^%w%._%- ]', "_")
+    local encoded = name:gsub("[^%w%._%-]", function(c) return string.format("%%%02X", c:byte()) end)
+    return string.format("Content-Disposition: attachment; filename=\"%s\"; filename*=UTF-8''%s", ascii, encoded)
+end
+
+function DropServer:serveShot(client, req)
+    local full, name = self:shotPath(req.query.id)
+    if not full then return self:sendJson(client, 404, { error = "No such screenshot" }) end
+    local extra = req.query.download == "1" and { contentDisposition(name) } or nil
+    -- Names carry a timestamp, so the browser may keep its copy.
+    return self:sendFile(client, full, SHOT_TYPES[extOf(name)], extra, "private, max-age=86400")
+end
+
+function DropServer:shoot(client, req)
+    if not self.takeShot then
+        return self:sendJson(client, 404, { error = "Screenshots are not available here" })
+    end
+    local delay = math.floor(tonumber(req.query.delay or "0") or 0)
+    if delay < 0 or delay > MAX_SHOT_DELAY then
+        return self:sendJson(client, 400, { error = "Delay must be 0 to " .. MAX_SHOT_DELAY .. " seconds" })
+    end
+    local ok, info, err = pcall(self.takeShot, delay)
+    if not ok then info, err = nil, info end
+    if not info then
+        return self:sendJson(client, 409, { error = tostring(err or "Could not take a screenshot") })
+    end
+    return self:sendJson(client, info.pending and 202 or 201, info)
+end
+
+function DropServer:deleteShot(client, req)
+    local full, name = self:shotPath(req.query.id)
+    if not full then return self:sendJson(client, 404, { error = "No such screenshot" }) end
+    local ok, err = os.remove(full)
+    if not ok then
+        return self:sendJson(client, 500, { error = "Could not delete: " .. tostring(err) })
+    end
+    self.log("QoL: deleted screenshot", name)
+    return self:sendJson(client, 200, { deleted = name })
+end
+
 -- Exposed for tests
+DropServer._cleanShotName = cleanShotName
 DropServer._cleanFileName = cleanFileName
 DropServer._cleanRelPath = cleanRelPath
 DropServer._toJson = toJson
