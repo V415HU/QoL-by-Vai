@@ -57,6 +57,19 @@ actions or ZenOS controls:
 ZenOS hides KOReader's top menu, so the QoL tab isn't where you'd normally
 look. Put QoL where ZenOS keeps its shortcuts instead:
 
+<table>
+  <tr>
+    <td align="center"><img src="zen_control.png" alt="ZenOS Controls panel with the QoL Wi-Fi drop button" width="260"></td>
+    <td align="center"><img src="zen_launcher.png" alt="QoL by Vai in the ZenOS Launcher" width="260"></td>
+    <td align="center"><img src="zen_menu.png" alt="The QoL menu opened under ZenOS" width="260"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Wi-Fi drop in Controls</sub></td>
+    <td align="center"><sub>QoL in the Launcher</sub></td>
+    <td align="center"><sub>The QoL menu under ZenOS</sub></td>
+  </tr>
+</table>
+
 **In the Controls panel** (the panel you swipe down for)
 
 1. Open **Zen Settings → Interface → Controls** and go to its button list.
@@ -75,12 +88,6 @@ picker).
 2. Tap **Add → Plugin Menu → QoL by Vai**.
 3. Same as above: the heart should be picked for you, or choose
    **qol_by_vai** as the icon.
-
-**On the Home page**
-
-Turn on **QoL by Vai** under **Zen Settings → Home → Widgets**. It shows what
-QoL is doing right now (for example "Wi-Fi drop running · Wi-Fi off in 2 min")
-and opens the QoL menu when tapped.
 
 The QoL tab itself is still in KOReader's full menu (switch Zen Mode off to
 see it).
