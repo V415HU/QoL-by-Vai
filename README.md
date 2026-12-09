@@ -60,3 +60,10 @@ actions or ZenOS controls:
   pop-ups or swipes. Its pop-ups are standard KOReader ones, so UI plugins that
   restyle pop-ups (like ZenOS) style these too.
 - Declutter never suggests switching off SimpleUI, ZenOS or Project: Title.
+
+## Thanks
+
+- **[KOReader](https://github.com/koreader/koreader)** and its contributors: QoL is built entirely on KOReader's plugin system and widgets.
+- **[SimpleUI](https://github.com/doctorhetfield-cmd/simpleui.koplugin)**, **[ZenOS](https://github.com/AnthonyGress/zen_ui.koplugin)** and **[Project: Title](https://github.com/joshuacant/ProjectTitle)**: for showing how much nicer KOReader can feel, and for being the interfaces QoL is designed to sit alongside.
+- **[Verso](https://github.com/ShaderCompilation/Verso)**: its PIN-protected Wi-Fi transfer page inspired Wi-Fi drop.
+- The **MobileRead** forums community, for years of Kindle and KOReader know-how.
