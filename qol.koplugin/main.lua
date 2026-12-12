@@ -132,6 +132,12 @@ function QoL:init()
         -- Once per KOReader start, after the network state has settled.
         UIManager:scheduleIn(5, function() AutoWifi.onStartup() end)
     end
+    pcall(QoL.setupUpdater, self)
+    if not state.update_cleaned then
+        state.update_cleaned = true
+        pcall(function() require("updater").cleanup() end)
+        UIManager:scheduleIn(20, function() QoL.dailyUpdateCheck() end)
+    end
 end
 
 function QoL:onDispatcherRegisterActions()
@@ -242,6 +248,7 @@ function QoL:onExit() self.stopDrop() end
 function QoL:onNetworkConnected()
     pcall(function() require("focus").onNetworkConnected() end)
     pcall(AutoWifi.onNetworkConnected)
+    UIManager:scheduleIn(15, function() QoL.dailyUpdateCheck() end)
 end
 
 function QoL:onNetworkDisconnected()
@@ -260,7 +267,10 @@ end
 -- The QoL tab in KOReader's top menu bar. Added to both menu layouts (file
 -- browser and reader) once, when this file loads, before any menu is built.
 local TAB_ID = "qol"
-local VERSION = "1.3.1"
+local VERSION = "1.5"
+-- When this KOReader started: a font added before that, but not loaded, was
+-- skipped by KOReader (not just waiting for a restart).
+local STARTED_AT = os.time()
 local TAB_ORDER = {
     "qol_tab_header",
     "----------------------------",
@@ -277,6 +287,7 @@ local TAB_ORDER = {
     "qol_tab_declutter",
     "----------------------------",
     "qol_tab_also_in_menus",
+    "qol_tab_updates",
     "qol_tab_about",
 }
 
@@ -359,6 +370,42 @@ function QoL:menuDefinitions()
         font_func = function(size) return require("ui/font"):getFace("tfont", size) end,
         keep_menu_open = true,
         callback = function() self:showAbout() end,
+    }
+    defs.updates = {
+        text_func = function()
+            local s = settings()
+            if s.update_available and require("updater").compare(s.update_available, VERSION) > 0 then
+                return withStatus(_("Updates"), T(_("%1 available"), s.update_available))
+            end
+            return withStatus(_("Updates"), VERSION)
+        end,
+        sub_item_table_func = function()
+            local Updater = require("updater")
+            local backup = Updater.backupVersion()
+            return {
+                {
+                    text = _("Check for updates"),
+                    callback = function() QoL.checkForUpdates(true) end,
+                },
+                {
+                    text = _("Check once a day when Wi-Fi is on"),
+                    help_text = _("Only when Wi-Fi is already on: QoL never turns Wi-Fi on just to check, and never installs anything without asking."),
+                    checked_func = function() return settings().update_auto ~= false end,
+                    callback = function()
+                        local s = settings()
+                        s.update_auto = (s.update_auto == false) and nil or false
+                        saveSettings(s)
+                    end,
+                    separator = true,
+                },
+                {
+                    text = backup and T(_("Go back to %1"), backup) or _("Go back to the previous version"),
+                    enabled_func = function() return Updater.backupVersion() ~= nil end,
+                    help_text = _("QoL keeps the version before the last update, so you can go back to it. Only these two versions are ever kept."),
+                    callback = function() QoL.confirmRollback() end,
+                },
+            }
+        end,
     }
     defs.about = {
         text = _("About QoL by Vai"),
@@ -874,6 +921,32 @@ function QoL:startDrop()
         end)(),
         shotSources = function() return QoL.shotSources() end,
         takeShot = function(delay) return QoL.takeShot(delay) end,
+        fonts = {
+            dir = function() return require("fonts").dir() end,
+            ensureDir = function() return require("fonts").ensureDir() end,
+            catalog = function() return QoL.fontCatalog() end,
+            installZip = function(path, keep_all) return require("fonts").installZip(path, keep_all) end,
+            path = function(name) return require("fonts").path(name) end,
+            isKnown = function(path) return QoL.isKnownFont(path) end,
+            zipFamily = function(source, name) return QoL.zipFontFamily(source, name) end,
+            restart = function()
+                UIManager:askForRestart(_("Fonts were added or removed over Wi-Fi. Restart KOReader to use them?"))
+            end,
+        },
+        update = {
+            version = VERSION,
+            tempDir = function() return require("updater").tempDir() end,
+            installZip = function(path)
+                local res, err = require("updater").installZip(path)
+                if res then QoL.afterUpdate(res) end
+                return res, err
+            end,
+        },
+        wallpapers = {
+            info = function() return QoL.wallpaperInfo() end,
+            setup = function(what) return QoL.setupWallpapers(what) end,
+            set = function(key, value, set) return QoL.setWallpaperSetting(key, value, set) end,
+        },
         log = function(...) logger.dbg(...) end,
     }
     kindleFirewall("A", s.port)
@@ -1298,6 +1371,431 @@ function QoL.screenshots()
     end
     table.sort(out, function(a, b) return (a.modified or 0) > (b.modified or 0) end)
     return out
+end
+
+---------------------------------------------------------------------------
+-- Fonts: everything KOReader can use, grouped by family
+---------------------------------------------------------------------------
+
+-- { families = { {name, source, styles = {...}, files = {added file names}} },
+--   pending = {file names added since KOReader started} }
+-- source: "added" (with QoL, can be deleted), "koreader" (ships with it),
+-- "device" (the reader's own fonts).
+function QoL.fontCatalog()
+    local Fonts = require("fonts")
+    local qol_dir = Fonts.dir() .. "/"
+    local ok, FontList = pcall(require, "fontlist")
+    local families, by_key, known = {}, {}, {}
+    local function styleName(face)
+        if face.bold and face.italic then return "Bold Italic" end
+        if face.bold then return "Bold" end
+        if face.italic then return "Italic" end
+        return "Regular"
+    end
+    local cwd = lfs.currentdir()
+    local ko_dir = Fonts.dir():match("^(.*)/[^/]+$") .. "/"
+    local function absolute(path)
+        if path:sub(1, 2) == "./" then return cwd .. path:sub(2) end
+        if path:sub(1, 1) ~= "/" then return cwd .. "/" .. path end
+        return path
+    end
+    local function sourceOf(path)
+        path = absolute(path)
+        if path:sub(1, #qol_dir) == qol_dir then return "added" end
+        if path:sub(1, #ko_dir) == ko_dir then return "koreader" end
+        return "device"
+    end
+    if ok and type(FontList) == "table" then
+        pcall(function() FontList:getFontList() end)
+        for path, faces in pairs(FontList.fontinfo or {}) do
+            if type(faces) == "table" then
+                for _i, face in ipairs(faces) do
+                    if type(face) == "table" and type(face.name) == "string" then
+                        local src = sourceOf(path)
+                        local key = src .. "\0" .. face.name
+                        local fam = by_key[key]
+                        if not fam then
+                            fam = { name = face.name, source = src, styles = {}, files = {}, paths = {}, _seen = {} }
+                            by_key[key] = fam
+                            families[#families + 1] = fam
+                        end
+                        local st = styleName(face)
+                        if not fam._seen[st] then fam._seen[st] = true; fam.styles[#fam.styles + 1] = st end
+                        local abs = absolute(path)
+                        if not fam._seen["p:" .. abs] then
+                            fam._seen["p:" .. abs] = true
+                            fam.paths[#fam.paths + 1] = abs
+                        end
+                        local file = path:match("([^/]+)$")
+                        if src == "added" and file and not fam._seen["f:" .. file] then
+                            fam._seen["f:" .. file] = true
+                            fam.files[#fam.files + 1] = file
+                        end
+                        if src == "added" and file then known[file] = true end
+                    end
+                end
+            end
+        end
+    end
+    local order = { Regular = 1, Italic = 2, Bold = 3, ["Bold Italic"] = 4 }
+    for _i, fam in ipairs(families) do
+        fam._seen = nil
+        table.sort(fam.styles, function(a, b) return (order[a] or 9) < (order[b] or 9) end)
+    end
+    local src_order = { added = 1, device = 2, koreader = 3 }
+    table.sort(families, function(a, b)
+        if a.source ~= b.source then return src_order[a.source] < src_order[b.source] end
+        return a.name:lower() < b.name:lower()
+    end)
+    -- Fonts added since KOReader started aren't scanned yet.
+    local pending = {}
+    for _i, f in ipairs(Fonts.list()) do
+        if not known[f.name] then
+            pending[#pending + 1] = { name = f.name, size = f.size,
+                not_loaded = (f.modified or 0) < STARTED_AT - 5 }
+        end
+    end
+    return { families = families, pending = pending, folder = Fonts.dir() }
+end
+
+-- Is this one of the font files KOReader has found? (Only those can be
+-- downloaded from the drop page.)
+function QoL.isKnownFont(path)
+    if type(path) ~= "string" or path == "" then return false end
+    for _i, fam in ipairs(QoL.fontCatalog().families) do
+        for _j, p in ipairs(fam.paths or {}) do
+            if p == path then return true end
+        end
+    end
+    return false
+end
+
+-- Zip one family's files for download. Returns temp path, file name.
+function QoL.zipFontFamily(source, name)
+    local fam
+    for _i, f in ipairs(QoL.fontCatalog().families) do
+        if f.source == source and f.name == name then fam = f; break end
+    end
+    if not fam or #(fam.paths or {}) == 0 then return nil, "No such font family" end
+    local ok, Archiver = pcall(require, "ffi/archiver")
+    if not ok or not Archiver.Writer then return nil, "This KOReader can't make zip files" end
+    local tmp = require("datastorage"):getFullDataDir() .. "/.qol-font-export.zip"
+    os.remove(tmp)
+    local w = Archiver.Writer:new()
+    if not w:open(tmp, "zip") then return nil, "Couldn't make the zip" end
+    pcall(function() w:setZipCompression("deflate") end)
+    local used = {}
+    for _i, p in ipairs(fam.paths) do
+        local base = p:match("([^/]+)$")
+        if base and not used[base] then
+            used[base] = true
+            w:addPath(base, p)
+        end
+    end
+    w:close()
+    local zname = (name:gsub('[^%w%-_ ]', ""):gsub("%s+", "-")) .. "-fonts.zip"
+    return tmp, zname
+end
+
+---------------------------------------------------------------------------
+-- Updates over Wi-Fi
+---------------------------------------------------------------------------
+
+-- GET a URL, following redirects (GitHub's downloads redirect to its file
+-- host). Returns code, headers, body.
+local function httpGet(url, binary, quick)
+    local http = require("socket.http")
+    local ltn12 = require("ltn12")
+    local socket = require("socket")
+    local socketutil = require("socketutil")
+    for _hop = 1, 6 do
+        local chunks = {}
+        if quick then socketutil:set_timeout(5, 15)
+        else socketutil:set_timeout(socketutil.FILE_BLOCK_TIMEOUT, socketutil.FILE_TOTAL_TIMEOUT) end
+        local code, headers = socket.skip(1, http.request{
+            url = url,
+            method = "GET",
+            redirect = false,
+            headers = {
+                ["User-Agent"] = (socketutil.USER_AGENT or "KOReader") .. " QoL-by-Vai/" .. VERSION,
+                ["Accept"] = binary and "application/octet-stream" or "application/vnd.github+json",
+            },
+            sink = ltn12.sink.table(chunks),
+        })
+        socketutil:reset_timeout()
+        local location = headers and (headers.location or headers.Location)
+        if (code == 301 or code == 302 or code == 303 or code == 307 or code == 308) and location then
+            url = location
+        else
+            return code, headers, table.concat(chunks)
+        end
+    end
+    return nil, nil, nil
+end
+
+function QoL:setupUpdater()
+    local Updater = require("updater")
+    local json_decode
+    local okr, rapidjson = pcall(require, "rapidjson")
+    if okr and rapidjson.decode then json_decode = rapidjson.decode
+    else json_decode = require("json").decode end
+    local oks, sha2 = pcall(require, "ffi/sha2")
+    Updater.setup{
+        plugin_path = self.path,
+        version = VERSION,
+        http = function(url, binary) return httpGet(url, binary, state.quick_http) end,
+        Archiver = require("ffi/archiver"),
+        sha256 = oks and sha2.sha256 or nil,
+        json_decode = json_decode,
+    }
+end
+
+function QoL.afterUpdate(res)
+    local s = settings()
+    s.update_available = nil
+    saveSettings(s)
+    UIManager:nextTick(function()
+        UIManager:askForRestart(T(_("QoL by Vai %1 is installed (you had %2). Restart KOReader to use it?"), res.version, res.from or VERSION))
+    end)
+end
+
+local function busy(text)
+    local msg = InfoMessage:new{ text = text }
+    UIManager:show(msg)
+    UIManager:forceRePaint()
+    return msg
+end
+
+function QoL.installRelease(rel)
+    local Updater = require("updater")
+    AutoWifi.hold("update")
+    local msg = busy(T(_("Downloading QoL by Vai %1…"), rel.version))
+    local zip = Updater.tempDir() .. "/.qol-update-download.zip"
+    local ok, err = Updater.download(rel.url, zip, rel.size)
+    if ok then ok, err = Updater.checkDigest(zip, rel.digest) end
+    local res
+    if ok then
+        UIManager:close(msg)
+        msg = busy(_("Installing…"))
+        res, err = Updater.installZip(zip)
+    end
+    os.remove(zip)
+    UIManager:close(msg)
+    AutoWifi.release("update")
+    if res then
+        QoL.afterUpdate(res)
+    else
+        UIManager:show(InfoMessage:new{ text = T(_("The update didn't install. Your current version is unchanged.\n\n%1"), tostring(err)) })
+    end
+end
+
+function QoL.checkForUpdates(interactive)
+    local Updater = require("updater")
+    local function check()
+        AutoWifi.hold("update")
+        local msg = interactive and busy(_("Checking for updates…"))
+        state.quick_http = not interactive
+        local rel, err = Updater.latest()
+        state.quick_http = nil
+        if msg then UIManager:close(msg) end
+        AutoWifi.release("update")
+        local s = settings()
+        s.update_last_check = os.time()
+        if rel and Updater.compare(rel.version, VERSION) > 0 then
+            s.update_available = rel.version
+            saveSettings(s)
+            if interactive then
+                UIManager:show(ConfirmBox:new{
+                    text = T(_("QoL by Vai %1 is available. You have %2.\n\n%3"), rel.version, VERSION, Updater.shortNotes(rel.notes)),
+                    ok_text = _("Update"),
+                    cancel_text = _("Later"),
+                    ok_callback = function() QoL.installRelease(rel) end,
+                })
+            elseif s.update_told ~= rel.version then
+                s.update_told = rel.version
+                saveSettings(s)
+                UIManager:show(InfoMessage:new{
+                    text = T(_("QoL by Vai %1 is available.\nUpdate it from the QoL tab → Updates."), rel.version),
+                    timeout = 6,
+                })
+            end
+            return
+        end
+        s.update_available = nil
+        saveSettings(s)
+        if interactive then
+            UIManager:show(InfoMessage:new{
+                text = rel and T(_("You have the latest version (%1)."), VERSION) or T(_("Couldn't check for updates.\n\n%1"), tostring(err)),
+            })
+        end
+    end
+    if interactive then
+        NetworkMgr:runWhenOnline(check)
+    else
+        check()
+    end
+end
+
+-- At most once a day, only when Wi-Fi is already on and nobody's asleep.
+function QoL.dailyUpdateCheck()
+    local s = settings()
+    if s.update_auto == false or state.asleep or Device.screen_saver_mode then return end
+    if os.time() - (s.update_last_check or 0) < 24 * 3600 then return end
+    local ok, online = pcall(function() return NetworkMgr:isOnline() end)
+    if not (ok and online) then return end
+    local okf, Focus = pcall(require, "focus")
+    if okf and Focus.lockdownActive and Focus.lockdownActive() then return end
+    pcall(QoL.checkForUpdates, false)
+end
+
+function QoL.confirmRollback()
+    local Updater = require("updater")
+    local target = Updater.backupVersion()
+    if not target then return end
+    UIManager:show(ConfirmBox:new{
+        text = T(_("Go back to QoL by Vai %1?\n\nYou're on %2. It stays as the backup, so you can switch back the same way."), target, VERSION),
+        ok_text = _("Go back"),
+        ok_callback = function()
+            local res, err = Updater.rollback()
+            if res then
+                UIManager:askForRestart(T(_("QoL by Vai %1 is back in place. Restart KOReader to use it?"), res.version))
+            else
+                UIManager:show(InfoMessage:new{ text = T(_("Couldn't go back:\n%1"), tostring(err)) })
+            end
+        end,
+    })
+end
+
+-- Sleep screen images: KOReader's "random image from folder" sleep screen.
+-- The folder is the one chosen under Sleep screen → Custom images → Choose
+-- random image folder, so it's right on every device.
+function QoL.wallpaperInfo()
+    local dir = G_reader_settings:readSetting("screensaver_dir")
+    if type(dir) == "string" then dir = dir:gsub("/+$", "") end
+    if dir == "" then dir = nil end
+    local fit = "fit"
+    if G_reader_settings:isTrue("screensaver_images_crop_to_fit") then fit = "crop"
+    elseif G_reader_settings:isTrue("screensaver_stretch_images") then fit = "stretch" end
+    return {
+        dir = dir,
+        active = G_reader_settings:readSetting("screensaver_type") == "random_image",
+        screen = string.format("%d×%d", Device.screen:getWidth(), Device.screen:getHeight()),
+        wallpapers = QoL.wallpaperTarget(),
+        settings = {
+            background = G_reader_settings:readSetting("screensaver_img_background") or "black",
+            fit = fit,
+            rotate = G_reader_settings:isTrue("screensaver_rotate_auto_for_best_fit"),
+            order = G_reader_settings:isTrue("screensaver_cycle_images_alphabetically") and "order" or "random",
+            numbered = settings().wall_numbered == true,
+            prefix = settings().wall_prefix or "",
+            -- the Wallpapers tab: numbered as wall_001… unless changed
+            wall_numbered = settings().wp_numbered ~= false,
+            wall_prefix = settings().wp_prefix or "wall_",
+        },
+    }
+end
+
+-- Where the UI plugin in use keeps its wallpapers, so the Wallpapers tab
+-- never touches the sleep screen folder. nil when no such plugin is enabled.
+--   ZenOS:    <KOReader>/resources/wallpapers   (JPG, PNG)
+--   SimpleUI: <KOReader>/settings/simpleui/sui_wallpapers   (JPG, PNG, BMP, GIF, WebP)
+function QoL.wallpaperTarget()
+    local inst = state.instance
+    local plugins = inst and inst.path and inst.path:match("^(.*)/[^/]+$")
+    if not plugins then return nil end
+    local disabled = G_reader_settings:readSetting("plugins_disabled") or {}
+    local function on(folder, name)
+        return lfs.attributes(plugins .. "/" .. folder, "mode") == "directory" and not disabled[name]
+    end
+    local DataStorage = require("datastorage")
+    if on("zen_ui.koplugin", "zen_ui") or on("zenos.koplugin", "zenos") then
+        return { ui = "ZenOS", dir = DataStorage:getFullDataDir() .. "/resources/wallpapers",
+                 exts = { "jpg", "jpeg", "png" } }
+    end
+    if on("simpleui.koplugin", "simpleui") then
+        return { ui = "SimpleUI", dir = DataStorage:getSettingsDir() .. "/simpleui/sui_wallpapers",
+                 exts = { "jpg", "jpeg", "png", "bmp", "gif", "webp" } }
+    end
+    return nil
+end
+
+-- KOReader's own sleep screen image settings (the same ones as in its
+-- Sleep screen menu), plus QoL's numbered names. Only known values.
+local WALL_SETTINGS = {
+    background = { black = true, white = true, none = true },
+    fit = { fit = true, stretch = true, crop = true },
+    rotate = { ["1"] = true, ["0"] = true },
+    order = { random = true, order = true },
+    numbered = { ["1"] = true, ["0"] = true },
+    prefix = true, -- checked below
+}
+function QoL.setWallpaperSetting(key, value, set)
+    local wall = set == "wall"
+    if key == "prefix" then
+        if type(value) ~= "string" or #value > 20 or not value:match("^[%w _%-]*$") then
+            return nil, "A prefix can use letters, digits, spaces, _ and -, up to 20 characters"
+        end
+        local s = settings()
+        if wall then s.wp_prefix = value -- "" = no prefix (the default here is wall_)
+        else s.wall_prefix = value ~= "" and value or nil end
+        saveSettings(s)
+        return true
+    end
+    if wall then
+        -- Only naming applies to wallpapers: they're never on the sleep screen.
+        if key ~= "numbered" or (value ~= "1" and value ~= "0") then return nil, "Not a wallpaper setting" end
+        local s = settings()
+        s.wp_numbered = value == "1"
+        saveSettings(s)
+        return true
+    end
+    if not (WALL_SETTINGS[key] and WALL_SETTINGS[key][value]) then return nil, "Unknown setting" end
+    if key == "background" then
+        G_reader_settings:saveSetting("screensaver_img_background", value)
+    elseif key == "fit" then
+        if value == "crop" then
+            G_reader_settings:makeTrue("screensaver_images_crop_to_fit")
+            G_reader_settings:makeFalse("screensaver_stretch_images")
+        elseif value == "stretch" then
+            G_reader_settings:makeTrue("screensaver_stretch_images")
+            G_reader_settings:delSetting("screensaver_stretch_limit_percentage") -- stretch fully
+            G_reader_settings:makeFalse("screensaver_images_crop_to_fit")
+        else
+            G_reader_settings:makeFalse("screensaver_stretch_images")
+            G_reader_settings:makeFalse("screensaver_images_crop_to_fit")
+        end
+    elseif key == "rotate" then
+        G_reader_settings:saveSetting("screensaver_rotate_auto_for_best_fit", value == "1")
+    elseif key == "order" then
+        G_reader_settings:saveSetting("screensaver_cycle_images_alphabetically", value == "order")
+        G_reader_settings:delSetting("screensaver_cycle_index") -- start from the first image
+    elseif key == "numbered" then
+        local s = settings()
+        s.wall_numbered = value == "1" or nil
+        saveSettings(s)
+    end
+    G_reader_settings:flush()
+    return true
+end
+
+-- Only ever run from a button on the drop page.
+--   folder:   create <KOReader folder>/screensavers and choose it
+--   activate: show a random image from that folder on the sleep screen
+function QoL.setupWallpapers(what)
+    if what == "folder" then
+        local dir = require("datastorage"):getFullDataDir() .. "/screensavers"
+        if not util.makePath(dir) and lfs.attributes(dir, "mode") ~= "directory" then
+            return nil, _("Could not create the folder.")
+        end
+        G_reader_settings:saveSetting("screensaver_dir", dir)
+    elseif what == "activate" then
+        G_reader_settings:saveSetting("screensaver_type", "random_image")
+    else
+        return nil, "unknown step"
+    end
+    G_reader_settings:flush()
+    logger.info("QoL: sleep screen setup from the drop page:", what)
+    return true
 end
 
 -- Named like KOReader's own: Screenshot[_<book>_p<page>]_<date>_<time>.png

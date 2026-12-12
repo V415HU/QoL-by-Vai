@@ -18,6 +18,24 @@ Routes
   GET    /api/shot?id=      one screenshot (&download=1 to save it)
   POST   /api/shot?delay=N  take a screenshot now or in N seconds
   DELETE /api/shot?id=      delete a screenshot
+  GET    /api/wallpapers    sleep screen folder: state and images
+  GET    /api/wallpaper?name=   one image (&download=1 to save it)
+  PUT    /api/wallpaper?name=[&replace=1]   add an image (raw body)
+  DELETE /api/wallpaper?name=   delete an image
+  POST   /api/wallpapers/setup?what=folder|activate
+  POST   /api/wallpapers/setting?key=&value=   sleep screen image settings
+  POST   /api/wallpapers/renumber   rename all to 001, 002… in their order
+  POST   /api/wallpapers/move?name=&dir=up|down   swap with the neighbour
+  POST   /api/wallpapers/transfer?name=   move to the other tab
+  All take &set=sleep (default) or &set=wall: wallpapers go to the UI
+  plugin's own wallpaper folder (SimpleUI or ZenOS), never the sleep screen.
+  GET    /api/fonts         fonts added with QoL
+  PUT    /api/font?name=&all=1  add a .ttf/.otf/.ttc, or a zip of fonts
+  DELETE /api/font?name=    delete one
+  POST   /api/fonts/restart ask on the reader to restart KOReader
+  GET    /api/font-file?path=   download a font KOReader knows
+  GET    /api/font-family?source=&name=  download a font family as a zip
+  PUT    /api/qol-update    install a QoL release zip
 
 Every write needs the header "X-QoL: 1". Browsers can't add a custom header
 to a cross-site request without a CORS preflight, which this server never
@@ -35,6 +53,19 @@ local BOOK_EXTS = {
     md = true, rtf = true, html = true, htm = true, docx = true, doc = true,
     xps = true, chm = true, prc = true, pdb = true, zip = true,
 }
+
+-- Image types KOReader shows on the sleep screen (DocumentRegistry.image_ext)
+local WALL_TYPES = {
+    gif = "image/gif", jpeg = "image/jpeg", jpg = "image/jpeg", png = "image/png",
+    svg = "image/svg+xml", tif = "image/tiff", tiff = "image/tiff", webp = "image/webp",
+}
+local MAX_WALL = 50 * 1024 * 1024
+local KO_MAX_WALLS = 256 -- KOReader looks at this many images in the folder
+
+local FONT_EXTS = { ttf = true, otf = true, ttc = true }
+local MAX_FONT = 60 * 1024 * 1024
+local MAX_FONT_ZIP = 300 * 1024 * 1024
+local MAX_QOL_ZIP = 20 * 1024 * 1024
 
 local MAX_UPLOAD = 1024 * 1024 * 1024 -- 1 GiB
 local SPACE_MARGIN = 5 * 1024 * 1024  -- keep 5 MiB free
@@ -163,7 +194,8 @@ end
 
 -- A file name we are willing to create: no path parts, no control
 -- characters, no leading dot, a known book extension.
-local function cleanFileName(name)
+local function cleanFileName(name, exts)
+    exts = exts or BOOK_EXTS
     if type(name) ~= "string" then return nil end
     name = name:gsub("^.*[/\\]", "")        -- basename only
     name = name:gsub("[%c]", "")
@@ -171,7 +203,7 @@ local function cleanFileName(name)
     name = name:gsub("^[%.%s]+", "")        -- no hidden files / leading spaces
     name = name:gsub("[%.%s]+$", "")        -- no trailing dots / spaces
     if name == "" or #name > 200 then return nil end
-    if not BOOK_EXTS[extOf(name) or ""] then return nil end
+    if not exts[extOf(name) or ""] then return nil end
     return name
 end
 
@@ -215,6 +247,13 @@ end
   shotSources function() -> list of { key, dir, label, match = function(name) }
              folders that hold screenshots (match is optional)
   takeShot   function(delay) -> info or nil, error; info = { name, pending }
+  fonts      { dir = function() -> folder, catalog = function() -> {families, pending},
+               installZip = function(path, keep_all) -> {added, skipped} or nil, err,
+               restart = function() }
+  update     { version = "x.y", installZip = function(path) -> {version} or nil, err }
+  wallpapers { info = function() -> { dir, active, screen = "WxH" },
+               setup = function(what) -> true or nil, error }
+             the sleep screen image folder (KOReader's screensaver_dir)
   log        function(...) for debug output
 ]]
 function DropServer.new(opts)
@@ -231,6 +270,9 @@ function DropServer.new(opts)
     self.icon = opts.icon
     self.shotSources = opts.shotSources
     self.takeShot = opts.takeShot
+    self.wallpapers = opts.wallpapers
+    self.fonts = opts.fonts
+    self.update = opts.update
     self.log = opts.log or function() end
     self.pin = opts.pin or randomPin()
     self.sessions = {}
@@ -419,7 +461,7 @@ function DropServer:handleClient(client)
 
     if m == "GET" and (p == "/" or p == "/index.html") then
         return self:send(client, 200, "text/html; charset=utf-8", self.page,
-            { "Content-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'" })
+            { "Content-Security-Policy: default-src 'self'; img-src 'self' blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'" })
     end
     if m == "GET" and p == "/favicon.svg" and self.icon then
         return self:send(client, 200, "image/svg+xml", self.icon)
@@ -447,6 +489,7 @@ function DropServer:handleClient(client)
         return self:sendJson(client, 200, {
             device = self.device,
             free = self.diskFree and self.diskFree(self.root) or nil,
+            qol_version = self.update and self.update.version or nil,
         })
     elseif m == "GET" and p == "/api/log" then
         local ok, log = pcall(function() return self.getLog and self.getLog() or {} end)
@@ -459,6 +502,40 @@ function DropServer:handleClient(client)
         return self:delete(client, req)
     elseif m == "GET" and p == "/api/shots" then
         return self:sendJson(client, 200, { shots = self:listShots(), can_take = self.takeShot ~= nil })
+    elseif m == "GET" and p == "/api/fonts" then
+        return self:sendJson(client, 200, self:fontState())
+    elseif m == "PUT" and p == "/api/font" then
+        return self:uploadFont(client, req)
+    elseif m == "DELETE" and p == "/api/font" then
+        return self:deleteFont(client, req)
+    elseif m == "POST" and p == "/api/fonts/restart" then
+        if not (self.fonts and self.fonts.restart) then return self:sendJson(client, 404, { error = "Not available" }) end
+        pcall(self.fonts.restart)
+        return self:sendJson(client, 200, { asked = true })
+    elseif m == "GET" and p == "/api/font-file" then
+        return self:serveFontFile(client, req)
+    elseif m == "GET" and p == "/api/font-family" then
+        return self:serveFontFamily(client, req)
+    elseif m == "PUT" and p == "/api/qol-update" then
+        return self:uploadUpdate(client, req)
+    elseif m == "GET" and p == "/api/wallpapers" then
+        return self:sendJson(client, 200, self:wallpaperState(req.query.set))
+    elseif m == "GET" and p == "/api/wallpaper" then
+        return self:serveWallpaper(client, req)
+    elseif m == "PUT" and p == "/api/wallpaper" then
+        return self:uploadWallpaper(client, req)
+    elseif m == "DELETE" and p == "/api/wallpaper" then
+        return self:deleteWallpaper(client, req)
+    elseif m == "POST" and p == "/api/wallpapers/setup" then
+        return self:setupWallpapers(client, req)
+    elseif m == "POST" and p == "/api/wallpapers/setting" then
+        return self:wallpaperSetting(client, req)
+    elseif m == "POST" and p == "/api/wallpapers/renumber" then
+        return self:renumberWallpapers(client, req)
+    elseif m == "POST" and p == "/api/wallpapers/move" then
+        return self:moveWallpaper(client, req)
+    elseif m == "POST" and p == "/api/wallpapers/transfer" then
+        return self:transferWallpaper(client, req)
     elseif m == "GET" and p == "/api/shot" then
         return self:serveShot(client, req)
     elseif m == "POST" and p == "/api/shot" then
@@ -555,6 +632,26 @@ function DropServer:uniquePath(dir, name)
     return nil
 end
 
+-- Stream a request body of len bytes into an open file. The UI is blocked
+-- meanwhile, which is fine: the user is at their phone or computer.
+function DropServer:receiveBody(client, f, len)
+    client:settimeout(20)
+    local remaining = len
+    while remaining > 0 do
+        local want = math.min(65536, remaining)
+        local data, err, partial = client:receive(want)
+        local chunk = data or partial
+        if chunk and #chunk > 0 then
+            f:write(chunk)
+            remaining = remaining - #chunk
+        end
+        if not data and (err ~= "timeout" or not chunk or #chunk == 0) then
+            return false, remaining
+        end
+    end
+    return true, remaining
+end
+
 function DropServer:upload(client, req)
     local name = cleanFileName(req.query.name)
     if not name then
@@ -591,24 +688,7 @@ function DropServer:upload(client, req)
         return self:sendJson(client, 500, { error = "Could not write: " .. tostring(ferr) })
     end
 
-    -- Stream the body to disk. The UI is blocked meanwhile, which is fine:
-    -- the user is at their computer.
-    client:settimeout(20)
-    local remaining = len
-    local ok = true
-    while remaining > 0 do
-        local want = math.min(65536, remaining)
-        local data, err, partial = client:receive(want)
-        local chunk = data or partial
-        if chunk and #chunk > 0 then
-            f:write(chunk)
-            remaining = remaining - #chunk
-        end
-        if not data and (err ~= "timeout" or not chunk or #chunk == 0) then
-            ok = false
-            break
-        end
-    end
+    local ok, remaining = self:receiveBody(client, f, len)
     f:close()
     if not ok or remaining ~= 0 then
         os.remove(part)
@@ -759,6 +839,481 @@ function DropServer:deleteShot(client, req)
     end
     self.log("QoL: deleted screenshot", name)
     return self:sendJson(client, 200, { deleted = name })
+end
+
+---------------------------------------------------------------------------
+-- Sleep screen images: the folder KOReader picks a random image from
+---------------------------------------------------------------------------
+
+-- "img2" < "img10", like KOReader sorts the sleep screen folder.
+local function natLess(a, b)
+    a, b = a:lower(), b:lower()
+    local ia, ib = 1, 1
+    while ia <= #a and ib <= #b do
+        local da, db = a:match("^%d+", ia), b:match("^%d+", ib)
+        if da and db then
+            local na, nb = tonumber(da), tonumber(db)
+            if na ~= nb then return na < nb end
+            if #da ~= #db then return #da < #db end
+            ia, ib = ia + #da, ib + #db
+        else
+            local ca, cb = a:sub(ia, ia), b:sub(ib, ib)
+            if ca ~= cb then return ca < cb end
+            ia, ib = ia + 1, ib + 1
+        end
+    end
+    return #a - ia < #b - ib
+end
+
+local function setOf(v) return v == "wall" and "wall" or "sleep" end
+local OTHER_IMAGE_TYPES = { bmp = "image/bmp" }
+
+-- The folder for a tab. "sleep": KOReader's sleep screen folder. "wall": the
+-- wallpaper folder of the UI plugin in use (info.wallpapers from the plugin),
+-- with that plugin's image types. create: make the wallpaper folder if needed.
+function DropServer:wallpaperInfo(set, create)
+    if not self.wallpapers then return nil end
+    local ok, info = pcall(self.wallpapers.info)
+    if not ok or type(info) ~= "table" then return nil end
+    info.set = setOf(set)
+    info.sleep_dir = info.dir
+    info.types = WALL_TYPES
+    if info.set == "wall" then
+        local wp = type(info.wallpapers) == "table" and info.wallpapers or nil
+        info.dir = wp and type(wp.dir) == "string" and wp.dir or nil
+        info.missing = nil
+        if info.dir then
+            if create and self.lfs.attributes(info.dir, "mode") ~= "directory" then
+                local acc = ""
+                for part in info.dir:gmatch("[^/]+") do
+                    acc = acc .. "/" .. part
+                    if not self.lfs.attributes(acc) then self.lfs.mkdir(acc) end
+                end
+            end
+            info.types = {}
+            for _, e in ipairs(wp.exts or {}) do
+                e = tostring(e):lower()
+                info.types[e] = WALL_TYPES[e] or OTHER_IMAGE_TYPES[e]
+            end
+        end
+        local st = info.settings or {}
+        info.settings = { numbered = st.wall_numbered ~= false, prefix = st.wall_prefix or "wall_" }
+        return info
+    end
+    if info.dir and self.lfs.attributes(info.dir, "mode") ~= "directory" then
+        info.missing = true
+    end
+    return info
+end
+
+function DropServer:countImages(dir, types)
+    local n = 0
+    types = types or WALL_TYPES
+    if not dir or self.lfs.attributes(dir, "mode") ~= "directory" then return 0 end
+    for name in self.lfs.dir(dir) do
+        local ext = extOf(name)
+        if name:sub(1, 1) ~= "." and ext and types[ext] and self.lfs.attributes(dir .. "/" .. name, "mode") == "file" then n = n + 1 end
+    end
+    return n
+end
+
+function DropServer:wallpaperState(set)
+    local info = self:wallpaperInfo(set)
+    if not info then return { available = false } end
+    local is_wall = info.set == "wall"
+    local wp = type(info.wallpapers) == "table" and info.wallpapers or nil
+    local state = {
+        available = true,
+        set = info.set,
+        configured = (is_wall and info.dir ~= nil) or (not is_wall and info.sleep_dir ~= nil and not info.missing),
+        missing = info.missing or false,
+        folder = info.dir,
+        sleep_folder = info.sleep_dir,
+        active = info.active or false,
+        screen = info.screen,
+        settings = info.settings,
+        wall_ui = wp and wp.ui or nil,
+        wall_types = {},
+        next_name = nil,
+        max = KO_MAX_WALLS,
+        images = {},
+        counts = {},
+    }
+    for e in pairs(is_wall and info.types or {}) do state.wall_types[#state.wall_types + 1] = e end
+    table.sort(state.wall_types)
+    if not is_wall and info.sleep_dir and not info.missing then
+        state.counts.sleep = self:countImages(info.sleep_dir)
+    elseif is_wall and info.sleep_dir and self.lfs.attributes(info.sleep_dir, "mode") == "directory" then
+        state.counts.sleep = self:countImages(info.sleep_dir)
+    end
+    if wp and wp.dir then
+        local wtypes = {}
+        for _, e in ipairs(wp.exts or {}) do wtypes[tostring(e):lower()] = true end
+        state.counts.wall = self:countImages(wp.dir, wtypes)
+    end
+    if state.configured and self.lfs.attributes(info.dir, "mode") == "directory" then
+        for name in self.lfs.dir(info.dir) do
+            local ext = extOf(name)
+            if name:sub(1, 1) ~= "." and ext and info.types[ext] then
+                local attr = self.lfs.attributes(info.dir .. "/" .. name)
+                if attr and attr.mode == "file" then
+                    state.images[#state.images + 1] = { name = name, size = attr.size, modified = attr.modification }
+                end
+            end
+            if #state.images >= MAX_LIST then break end
+        end
+        table.sort(state.images, function(a, b) return natLess(a.name, b.name) end)
+    end
+    if state.configured and info.settings and info.settings.numbered then
+        local prefix = self:wallPrefix(info)
+        state.next_name = string.format("%s%03d", prefix, self:nextWallIndex(info.dir, prefix))
+    end
+    return state
+end
+
+-- name -> absolute path of an existing image directly in the folder
+function DropServer:wallpaperPath(name, must_exist, set)
+    local info = self:wallpaperInfo(set)
+    if not info or not info.dir or info.missing then return nil, "no folder" end
+    if type(name) ~= "string" or name == "" or #name > 255 then return nil end
+    if name:find("[/\\%c]") or name:sub(1, 1) == "." then return nil end
+    if not info.types[extOf(name) or ""] then return nil end
+    local full = info.dir .. "/" .. name
+    if must_exist and self.lfs.attributes(full, "mode") ~= "file" then return nil end
+    return full, name, info.dir
+end
+
+-- Images from the internet can be SVGs with scripts in them: never let one
+-- run on this page's origin.
+local IMAGE_CSP = "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"
+
+function DropServer:serveWallpaper(client, req)
+    local full, name = self:wallpaperPath(req.query.name, true, req.query.set)
+    if not full then return self:sendJson(client, 404, { error = "No such image" }) end
+    local extra = { IMAGE_CSP }
+    if req.query.download == "1" then extra[#extra + 1] = contentDisposition(name) end
+    local ext = extOf(name)
+    return self:sendFile(client, full, WALL_TYPES[ext] or OTHER_IMAGE_TYPES[ext] or "application/octet-stream", extra, "private, max-age=60")
+end
+
+function DropServer:uploadWallpaper(client, req)
+    local info = self:wallpaperInfo(req.query.set, true)
+    if not info or not info.dir or info.missing then
+        return self:sendJson(client, 409, { error = info and info.set == "wall"
+            and "Wallpapers need SimpleUI or ZenOS" or "Set up a sleep screen folder first" })
+    end
+    local name = cleanFileName(req.query.name, info.types)
+    if not name then
+        local list = {}
+        for e in pairs(info.types) do list[#list + 1] = e end
+        table.sort(list)
+        return self:sendJson(client, 415, { error = (info.set == "wall" and "Wallpapers can be " or "Not an image KOReader can show (")
+            .. table.concat(list, ", ") .. (info.set == "wall" and "" or ")") })
+    end
+    local len = tonumber(req.headers["content-length"] or "")
+    if not len then return self:sendJson(client, 411, { error = "Content-Length required" }) end
+    if len > MAX_WALL then return self:sendJson(client, 413, { error = "Image too large (50 MB max)" }) end
+    if self.diskFree then
+        local free = self.diskFree(info.dir)
+        if free and free < len + SPACE_MARGIN then
+            return self:sendJson(client, 507, { error = "Not enough space on the device" })
+        end
+    end
+    if info.settings and info.settings.numbered and req.query.replace ~= "1" then
+        local prefix = self:wallPrefix(info)
+        name = string.format("%s%03d.%s", prefix, self:nextWallIndex(info.dir, prefix), extOf(name) == "jpeg" and "jpg" or extOf(name))
+    end
+    local dest, final_name
+    if req.query.replace == "1" then
+        dest, final_name = info.dir .. "/" .. name, name -- a re-cropped image replaces itself
+    else
+        dest, final_name = self:uniquePath(info.dir, name)
+    end
+    if not dest then return self:sendJson(client, 409, { error = "Too many files with that name" }) end
+    local part = info.dir .. "/." .. final_name .. ".part"
+    local f, ferr = io.open(part, "wb")
+    if not f then return self:sendJson(client, 500, { error = "Could not write: " .. tostring(ferr) }) end
+    local ok, remaining = self:receiveBody(client, f, len)
+    f:close()
+    if not ok or remaining ~= 0 then
+        os.remove(part)
+        return self:sendJson(client, 400, { error = "Upload interrupted" })
+    end
+    if req.query.replace == "1" then os.remove(dest) end
+    local renamed, rerr = os.rename(part, dest)
+    if not renamed then
+        os.remove(part)
+        return self:sendJson(client, 500, { error = "Could not save: " .. tostring(rerr) })
+    end
+    self.log("QoL: sleep screen image added", final_name, len)
+    return self:sendJson(client, 201, { saved = final_name, size = len })
+end
+
+-- The prefix for numbered names ("" or e.g. "wall_"), re-checked here.
+function DropServer:wallPrefix(info)
+    local p = info and info.settings and info.settings.prefix or ""
+    if type(p) ~= "string" or #p > 20 or not p:match("^[%w _%-]*$") then return "" end
+    return p
+end
+
+function DropServer:nextWallIndex(dir, prefix)
+    local top = 0
+    if self.lfs.attributes(dir, "mode") ~= "directory" then return 1 end
+    local pat = "^" .. (prefix or ""):gsub("%p", "%%%0") .. "(%d+)%.[%w]+$"
+    for name in self.lfs.dir(dir) do
+        local n = name:match(pat)
+        if n and WALL_TYPES[extOf(name) or ""] then top = math.max(top, tonumber(n)) end
+    end
+    return top + 1
+end
+
+function DropServer:wallpaperSetting(client, req)
+    if not (self.wallpapers and self.wallpapers.set) then return self:sendJson(client, 404, { error = "Not available" }) end
+    local ok, res, err = pcall(self.wallpapers.set, req.query.key, req.query.value, setOf(req.query.set))
+    if not ok or not res then return self:sendJson(client, 400, { error = tostring(ok and err or res) }) end
+    return self:sendJson(client, 200, self:wallpaperState(req.query.set))
+end
+
+-- Rename every image to 001.ext, 002.ext… in the current order. Two passes
+-- through hidden names, so no rename ever lands on another image.
+function DropServer:renumberWallpapers(client, req)
+    local st = self:wallpaperState(req and req.query.set)
+    if not st.configured then return self:sendJson(client, 409, { error = "No sleep screen folder" }) end
+    local dir, moves = st.folder, {}
+    local prefix = self:wallPrefix(self:wallpaperInfo(st.set))
+    for i, img in ipairs(st.images) do
+        local ext = extOf(img.name); if ext == "jpeg" then ext = "jpg" end
+        moves[#moves + 1] = { from = img.name, tmp = string.format(".qolrn-%04d.%s", i, ext), to = string.format("%s%03d.%s", prefix, i, ext) }
+    end
+    local done = {}
+    for _, m in ipairs(moves) do
+        if os.rename(dir .. "/" .. m.from, dir .. "/" .. m.tmp) then done[#done + 1] = m end
+    end
+    for _, m in ipairs(done) do
+        if not os.rename(dir .. "/" .. m.tmp, dir .. "/" .. m.to) then os.rename(dir .. "/" .. m.tmp, dir .. "/" .. m.from) end
+    end
+    self.log("QoL: sleep screen images renumbered", #done)
+    return self:sendJson(client, 200, self:wallpaperState(st.set))
+end
+
+-- Swap an image's name with the one before/after it, so it moves in the order.
+function DropServer:moveWallpaper(client, req)
+    local st = self:wallpaperState(req.query.set)
+    if not st.configured then return self:sendJson(client, 409, { error = "No sleep screen folder" }) end
+    local idx
+    for i, img in ipairs(st.images) do if img.name == req.query.name then idx = i end end
+    if not idx then return self:sendJson(client, 404, { error = "No such image" }) end
+    local other = req.query.dir == "up" and idx - 1 or idx + 1
+    if other < 1 or other > #st.images then return self:sendJson(client, 200, st) end
+    local a, b = st.images[idx].name, st.images[other].name
+    local sa, sb = a:match("^(.*)%.[%w]+$"), b:match("^(.*)%.[%w]+$")
+    local ea, eb = extOf(a), extOf(b)
+    local dir = st.folder
+    local tmp = dir .. "/.qolmv." .. ea
+    local na, nb = sb .. "." .. ea, sa .. "." .. eb -- a takes b's place, b takes a's
+    for _, n in ipairs({ na, nb }) do
+        if n ~= a and n ~= b and self.lfs.attributes(dir .. "/" .. n) then
+            return self:sendJson(client, 409, { error = "Another image already has that number: renumber first" })
+        end
+    end
+    if not os.rename(dir .. "/" .. a, tmp) then return self:sendJson(client, 500, { error = "Could not move" }) end
+    if not os.rename(dir .. "/" .. b, dir .. "/" .. nb) then
+        os.rename(tmp, dir .. "/" .. a)
+        return self:sendJson(client, 500, { error = "Could not move" })
+    end
+    os.rename(tmp, dir .. "/" .. na)
+    return self:sendJson(client, 200, self:wallpaperState(st.set))
+end
+
+-- Move an image to the other tab, named the way that tab names images.
+function DropServer:transferWallpaper(client, req)
+    local from = setOf(req.query.set)
+    local to = from == "wall" and "sleep" or "wall"
+    local full, name = self:wallpaperPath(req.query.name, true, from)
+    if not full then return self:sendJson(client, 404, { error = "No such image" }) end
+    local dest_info = self:wallpaperInfo(to, true)
+    if not dest_info or not dest_info.dir or self.lfs.attributes(dest_info.dir, "mode") ~= "directory" then
+        return self:sendJson(client, 500, { error = "Could not reach the other folder" })
+    end
+    if not dest_info.types[extOf(name) or ""] then
+        return self:sendJson(client, 415, { error = to == "wall" and "This kind of image can't be a wallpaper" or "KOReader can't show this kind of image on the sleep screen" })
+    end
+    local ext = extOf(name); if ext == "jpeg" then ext = "jpg" end
+    local dest, final
+    if dest_info.settings and dest_info.settings.numbered then
+        local prefix = self:wallPrefix(dest_info)
+        final = string.format("%s%03d.%s", prefix, self:nextWallIndex(dest_info.dir, prefix), ext)
+        dest = dest_info.dir .. "/" .. final
+    else
+        dest, final = self:uniquePath(dest_info.dir, name)
+    end
+    if not dest or self.lfs.attributes(dest) then return self:sendJson(client, 409, { error = "Name already taken" }) end
+    if not os.rename(full, dest) then
+        -- different storage: copy, then remove the original
+        local src, dst = io.open(full, "rb"), io.open(dest .. ".part", "wb")
+        local copied = false
+        if src and dst then
+            while true do
+                local chunk = src:read(65536)
+                if not chunk then break end
+                dst:write(chunk)
+            end
+            copied = true
+        end
+        if src then src:close() end
+        if dst then dst:close() end
+        if not copied or not os.rename(dest .. ".part", dest) then
+            os.remove(dest .. ".part")
+            return self:sendJson(client, 500, { error = "Could not move" })
+        end
+        os.remove(full)
+    end
+    local st = self:wallpaperState(from)
+    st.moved_to = final
+    return self:sendJson(client, 200, st)
+end
+
+function DropServer:deleteWallpaper(client, req)
+    local full, name = self:wallpaperPath(req.query.name, true, req.query.set)
+    if not full then return self:sendJson(client, 404, { error = "No such image" }) end
+    local ok, err = os.remove(full)
+    if not ok then return self:sendJson(client, 500, { error = "Could not delete: " .. tostring(err) }) end
+    self.log("QoL: sleep screen image deleted", name)
+    return self:sendJson(client, 200, { deleted = name })
+end
+
+function DropServer:setupWallpapers(client, req)
+    if not (self.wallpapers and self.wallpapers.setup) then
+        return self:sendJson(client, 404, { error = "Not available" })
+    end
+    local what = req.query.what
+    if what ~= "folder" and what ~= "activate" then
+        return self:sendJson(client, 400, { error = "Unknown setup step" })
+    end
+    local ok, res, err = pcall(self.wallpapers.setup, what)
+    if not ok or not res then
+        return self:sendJson(client, 500, { error = tostring(ok and err or res) })
+    end
+    return self:sendJson(client, 200, self:wallpaperState(req.query.set))
+end
+
+---------------------------------------------------------------------------
+-- Fonts and QoL updates: uploads that the plugin unpacks
+---------------------------------------------------------------------------
+
+-- Receive a body into a hidden temp file in dir. Returns path or nil, status, error.
+function DropServer:receiveToTemp(client, req, dir, tmp_name, max)
+    local len = tonumber(req.headers["content-length"] or "")
+    if not len then return nil, 411, "Content-Length required" end
+    if len > max then return nil, 413, "File too large" end
+    if self.diskFree then
+        local free = self.diskFree(dir)
+        if free and free < len * 2 + SPACE_MARGIN then return nil, 507, "Not enough space on the device" end
+    end
+    local path = dir .. "/" .. tmp_name
+    local f, ferr = io.open(path, "wb")
+    if not f then return nil, 500, "Could not write: " .. tostring(ferr) end
+    local ok, remaining = self:receiveBody(client, f, len)
+    f:close()
+    if not ok or remaining ~= 0 then
+        os.remove(path)
+        return nil, 400, "Upload interrupted"
+    end
+    return path, len
+end
+
+function DropServer:fontState()
+    if not self.fonts then return { available = false } end
+    local ok, cat = pcall(self.fonts.catalog)
+    if not ok or type(cat) ~= "table" then cat = { families = {}, pending = {} } end
+    local okd, dir = pcall(self.fonts.dir)
+    return { available = true, folder = okd and dir or nil,
+             families = cat.families or {}, pending = cat.pending or {},
+             restart_needed = self.fonts_changed or false }
+end
+
+function DropServer:uploadFont(client, req)
+    if not self.fonts then return self:sendJson(client, 404, { error = "Not available" }) end
+    local raw = type(req.query.name) == "string" and req.query.name or ""
+    local is_zip = extOf(raw) == "zip"
+    local name = not is_zip and cleanFileName(raw, FONT_EXTS)
+    if not is_zip and not name then
+        return self:sendJson(client, 415, { error = "Send a .ttf, .otf or .ttc font, or a .zip of fonts (like a Google Fonts download)" })
+    end
+    local okd, dir = pcall(self.fonts.ensureDir)
+    if not okd or not dir then return self:sendJson(client, 500, { error = "Could not create the fonts folder" }) end
+    if is_zip then
+        local path, status, err = self:receiveToTemp(client, req, dir, ".qol-fonts-upload.zip", MAX_FONT_ZIP)
+        if not path then return self:sendJson(client, status, { error = err }) end
+        local ok, res, ierr = pcall(self.fonts.installZip, path, req.query.all == "1")
+        os.remove(path)
+        if not ok or not res then
+            return self:sendJson(client, 422, { error = tostring(ok and ierr or res) })
+        end
+        if #res.added > 0 then self.fonts_changed = true end
+        self.log("QoL: fonts added from zip", #res.added)
+        return self:sendJson(client, 201, { added = res.added, skipped = res.skipped })
+    end
+    local dest = dir .. "/" .. name
+    local path, status, err = self:receiveToTemp(client, req, dir, "." .. name .. ".part", MAX_FONT)
+    if not path then return self:sendJson(client, status, { error = err }) end
+    os.remove(dest) -- same name: the new copy replaces the old one
+    if not os.rename(path, dest) then
+        os.remove(path)
+        return self:sendJson(client, 500, { error = "Could not save the font" })
+    end
+    self.fonts_changed = true
+    self.log("QoL: font added", name)
+    return self:sendJson(client, 201, { added = { name }, skipped = 0 })
+end
+
+function DropServer:deleteFont(client, req)
+    if not self.fonts then return self:sendJson(client, 404, { error = "Not available" }) end
+    local ok, full = pcall(self.fonts.path, req.query.name)
+    if not ok or not full then return self:sendJson(client, 404, { error = "No such font" }) end
+    local removed, err = os.remove(full)
+    if not removed then return self:sendJson(client, 500, { error = "Could not delete: " .. tostring(err) }) end
+    self.fonts_changed = true
+    return self:sendJson(client, 200, { deleted = req.query.name })
+end
+
+local FONT_MIME = { ttf = "font/ttf", otf = "font/otf", ttc = "font/collection", otc = "font/collection",
+                    woff = "font/woff", woff2 = "font/woff2", cff = "application/octet-stream" }
+
+-- Only fonts KOReader itself has found (fonts.isKnown) can be downloaded.
+function DropServer:serveFontFile(client, req)
+    if not (self.fonts and self.fonts.isKnown) then return self:sendJson(client, 404, { error = "Not available" }) end
+    local path = req.query.path
+    local ok, known = pcall(self.fonts.isKnown, path)
+    if not ok or not known or self.lfs.attributes(path, "mode") ~= "file" then
+        return self:sendJson(client, 404, { error = "No such font" })
+    end
+    local name = path:match("([^/]+)$")
+    return self:sendFile(client, path, FONT_MIME[extOf(name) or ""] or "application/octet-stream",
+        { contentDisposition(name) }, "private, max-age=60")
+end
+
+function DropServer:serveFontFamily(client, req)
+    if not (self.fonts and self.fonts.zipFamily) then return self:sendJson(client, 404, { error = "Not available" }) end
+    local ok, zip, zname = pcall(self.fonts.zipFamily, req.query.source, req.query.name)
+    if not ok or not zip then return self:sendJson(client, 404, { error = tostring(ok and zname or zip) }) end
+    self:sendFile(client, zip, "application/zip", { contentDisposition(zname) })
+    os.remove(zip)
+end
+
+function DropServer:uploadUpdate(client, req)
+    if not (self.update and self.update.installZip and self.update.tempDir) then
+        return self:sendJson(client, 404, { error = "Not available" })
+    end
+    local okd, dir = pcall(self.update.tempDir)
+    if not okd or not dir then return self:sendJson(client, 500, { error = "No place to put the update" }) end
+    local path, status, err = self:receiveToTemp(client, req, dir, ".qol-update-upload.zip", MAX_QOL_ZIP)
+    if not path then return self:sendJson(client, status, { error = err }) end
+    local ok, res, ierr = pcall(self.update.installZip, path)
+    os.remove(path)
+    if not ok or not res then return self:sendJson(client, 422, { error = tostring(ok and ierr or res) }) end
+    self.log("QoL: update installed from the drop page", res.version)
+    return self:sendJson(client, 201, res)
 end
 
 -- Exposed for tests
