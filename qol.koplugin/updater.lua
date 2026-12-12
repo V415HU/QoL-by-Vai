@@ -225,7 +225,9 @@ function Updater.installZip(zip_path)
     local arc = deps.Archiver.Reader:new()
     if not arc:open(zip_path) then return nil, "Not a zip file." end
     local root = info.prefix .. "qol.koplugin/"
-    for _i, e in ipairs(info.entries) do
+    -- KOReader's archiver only knows an entry once iterating has reached it,
+    -- so extract while walking the zip rather than looking files up by name.
+    for e in arc:iterate() do
         if e.path:sub(1, #root) == root then
             local rel = e.path:sub(#root + 1)
             local dest = staging .. "/qol.koplugin/" .. rel
