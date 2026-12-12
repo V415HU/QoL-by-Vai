@@ -29,8 +29,16 @@ local Updater = {
 local deps = {}
 -- plugin_path, version, http (function(url, binary?) -> code, headers, body),
 -- Archiver, sha256 (function(data) -> hex), json_decode
+-- KOReader gives plugins a path relative to its own folder ("plugins/qol.koplugin").
+local function absolute(path)
+    if type(path) ~= "string" or path:sub(1, 1) == "/" then return path end
+    return lfs.currentdir() .. "/" .. path:gsub("^%./", "")
+end
+Updater._absolute = absolute
+
 function Updater.setup(d)
     for k, v in pairs(d) do deps[k] = v end
+    deps.plugin_path = absolute(deps.plugin_path)
 end
 
 local function pluginsDir() return deps.plugin_path:match("^(.*)/[^/]+$") end
@@ -59,7 +67,7 @@ end
 Updater._removeTree = removeTree
 
 local function makePath(path)
-    local acc = ""
+    local acc = path:sub(1, 1) == "/" and "" or "."
     for part in path:gmatch("[^/]+") do
         acc = acc .. "/" .. part
         if not exists(acc) then lfs.mkdir(acc) end

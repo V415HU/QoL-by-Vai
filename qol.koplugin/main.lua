@@ -1708,12 +1708,16 @@ function QoL.wallpaperTarget()
         return lfs.attributes(plugins .. "/" .. folder, "mode") == "directory" and not disabled[name]
     end
     local DataStorage = require("datastorage")
+    local function abs(p) -- the settings dir is "./settings" on Kindles
+        if p:sub(1, 1) == "/" then return p end
+        return lfs.currentdir() .. "/" .. p:gsub("^%./", "")
+    end
     if on("zen_ui.koplugin", "zen_ui") or on("zenos.koplugin", "zenos") then
-        return { ui = "ZenOS", dir = DataStorage:getFullDataDir() .. "/resources/wallpapers",
+        return { ui = "ZenOS", dir = abs(DataStorage:getFullDataDir() .. "/resources/wallpapers"),
                  exts = { "jpg", "jpeg", "png" } }
     end
     if on("simpleui.koplugin", "simpleui") then
-        return { ui = "SimpleUI", dir = DataStorage:getSettingsDir() .. "/simpleui/sui_wallpapers",
+        return { ui = "SimpleUI", dir = abs(DataStorage:getSettingsDir() .. "/simpleui/sui_wallpapers"),
                  exts = { "jpg", "jpeg", "png", "bmp", "gif", "webp" } }
     end
     return nil

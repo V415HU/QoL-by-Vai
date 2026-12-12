@@ -884,7 +884,7 @@ function DropServer:wallpaperInfo(set, create)
         info.missing = nil
         if info.dir then
             if create and self.lfs.attributes(info.dir, "mode") ~= "directory" then
-                local acc = ""
+                local acc = info.dir:sub(1, 1) == "/" and "" or "."
                 for part in info.dir:gmatch("[^/]+") do
                     acc = acc .. "/" .. part
                     if not self.lfs.attributes(acc) then self.lfs.mkdir(acc) end
